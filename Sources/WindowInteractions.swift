@@ -3,14 +3,23 @@ import SwiftUI
 
 /// SwiftUI's hosting/scroll views consume background drags. Use AppKit's native window drag directly.
 struct WindowDragRegion: NSViewRepresentable {
+    /// Paints an invisible 2% wash so a fully transparent window still receives the click
+    /// (WindowServer sends clicks on zero-alpha pixels to the window underneath).
+    var paintsHitArea = false
     final class Handle: NSView {
+        var paints = false { didSet { needsDisplay = true } }
+        override func draw(_ dirtyRect: NSRect) {
+            guard paints else { return }
+            NSColor.white.withAlphaComponent(0.02).setFill()
+            dirtyRect.fill()
+        }
         override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
         override func mouseDown(with event:NSEvent) { window?.performDrag(with:event) }
         override func resetCursorRects() { addCursorRect(bounds,cursor:.openHand) }
         override var mouseDownCanMoveWindow: Bool { true }
     }
-    func makeNSView(context:Context) -> Handle { let view = Handle(); view.setAccessibilityLabel("拖动字幕窗口"); return view }
-    func updateNSView(_ nsView:Handle,context:Context) {}
+    func makeNSView(context:Context) -> Handle { let view = Handle(); view.paints = paintsHitArea; view.setAccessibilityLabel("拖动字幕窗口"); return view }
+    func updateNSView(_ nsView:Handle,context:Context) { if nsView.paints != paintsHitArea { nsView.paints = paintsHitArea } }
 }
 
 /// Scrolling up pauses following; arriving captions never take the reader away from older text.
@@ -99,6 +108,9 @@ struct WindowResizeBorder: NSViewRepresentable {
         override func draw(_ dirtyRect: NSRect) {
             // A zero-alpha window pixel is discarded by WindowServer before hitTest.
             // Keep only the narrow resize perimeter faintly painted, never the center.
+            // Clipped to the window's rounded corners: square corners here would give the
+            // window shadow a square outline around a rounded, transparent window.
+            NSBezierPath(roundedRect:bounds,xRadius:Workspace.corner,yRadius:Workspace.corner).addClip()
             NSColor.white.withAlphaComponent(0.02).setFill()
             NSRect(x:0,y:0,width:bounds.width,height:paintedEdge).fill()
             NSRect(x:0,y:bounds.height-paintedEdge,width:bounds.width,height:paintedEdge).fill()

@@ -10,6 +10,9 @@ struct CaptionSegment: Identifiable, Equatable {
     init(id: UUID = UUID(), english: String, created: Date = Date(), revision: Int = 0, bufferedSeconds: Double = 0) {
         self.id = id; self.english = english; self.created = created; self.revision = revision; self.bufferedSeconds = bufferedSeconds
     }
+    func revised(_ text: String) -> CaptionSegment {
+        CaptionSegment(id: id, english: text, created: created, revision: revision + 1, bufferedSeconds: bufferedSeconds)
+    }
 }
 
 enum SegmentChange {
@@ -47,6 +50,8 @@ struct Segmenter {
     /// Words of `committed`, cached so partials never re-tokenize committed text.
     private var committedWords: [String] = []
     private let sentences = SentenceSplitter()
+    private let longCaptions = CaptionBreaks()
+    private var checkedStable = -1
     private var previousWords: [String] = []
     private var wordSince: [Double] = []
     private var pendingSince: Double?
@@ -57,7 +62,7 @@ struct Segmenter {
         // previousWords is always words(join(lead, active)).
         // Never show the whole corrected hypothesis a second time below committed text.
         if !committedWords.isEmpty && !previousWords.starts(with: committedWords) { return "" }
-        return join(carry, previousWords.dropFirst(committedWords.count).joined(separator: " "))
+        return join(carry, CaptionText.render(previousWords.dropFirst(committedWords.count)))
     }
 
     mutating func ingest(_ text: String, final: Bool, audio: Double, utterance: Int,
@@ -66,23 +71,28 @@ struct Segmenter {
         var changes: [SegmentChange] = []
         if currentUtterance != utterance {
             // A missing final must not silently discard the previous hypothesis.
-            if !active.isEmpty { changes += finish(now: now) }
+            if pendingSince != nil { changes += finish(now: now) }
             currentUtterance = utterance
             lastAudio = -.infinity
         }
         let advanced = audio > lastAudio
-        if !final && !advanced && canonical(text) == active { return changes }
-        if active.isEmpty && committed.isEmpty && !text.isEmpty {
-            lead = carry; leadSince = carrySince; carry = ""
-            pendingSince = carrySince ?? now; carrySince = nil
+        // Nemotron can emit the same partial every 20 ms. Preserve its timing
+        // evidence without repeatedly tokenizing the entire utterance.
+        if text != active {
+            if pendingSince == nil && !text.isEmpty {
+                lead = carry; leadSince = carrySince; carry = ""
+                pendingSince = carrySince ?? now; carrySince = nil
+            }
+            active = text
+            let full = words(lead + " " + active)
+            var common = 0
+            while common < min(full.count, previousWords.count), full[common] == previousWords[common] { common += 1 }
+            wordSince.removeSubrange(common...)
+            wordSince.append(contentsOf: repeatElement(now, count: full.count - common))
+            previousWords = full
+            checkedStable = -1
         }
-        active = canonical(text)
-        let full = words(join(lead, active))
-        var common = 0
-        while common < min(full.count, previousWords.count), full[common] == previousWords[common] { common += 1 }
-        wordSince.removeSubrange(common...)
-        wordSince.append(contentsOf: repeatElement(now, count: full.count - common))
-        previousWords = full
+        let full = previousWords
         lastAudio = max(lastAudio, audio)
         if final {
             changes += finish(now: now)
@@ -94,34 +104,46 @@ struct Segmenter {
         // A revised cloud partial can retain the same word-end timestamp. Display
         // it immediately, but do not treat it as new progress for early submission.
         guard advanced else { return changes }
-        guard full.starts(with: committedWords) else { return changes } // Reconcile authoritatively at final.
-        let remaining = full[committedWords.count...]
+        let (offset, obsolete) = matchingPrefix()
+        let remaining = full[offset...]
         guard !remaining.isEmpty else { return changes }
-        let stableCount = wordSince[committedWords.count...].prefix { now - $0 >= configuration.confirmation }.count
+        let stableCount = wordSince[offset...].prefix { now - $0 >= configuration.confirmation }.count
         // Require a subsequent word: the end of a live hypothesis is especially revisable.
         let available = min(stableCount, remaining.count - 1)
+        guard available > 0, checkedStable != available else { return changes }
+        let stable = remaining.prefix(available)
+        let limit = CaptionBreaks.limit(stable)
+        // Revisions already paid the initial wait. A backlog of stable words
+        // should also drain without waiting another full budget for every line.
+        let canSplit = !obsolete.isEmpty || available >= limit || now - (pendingSince ?? now) >= configuration.maxWait
+        if canSplit { checkedStable = available }
         var count: Int?
-        // Only a stable word ending in terminal punctuation can close a sentence, so
-        // the tokenizer runs only when one exists, over the stable window plus one
-        // word of lookahead (for abbreviations such as "Dr. Smith").
-        if remaining.prefix(available).contains(where: Self.endsSentence) {
-            let window = remaining.prefix(available + 1).joined(separator: " ")
-            let words = Array(remaining)
-            count = sentences.lengths(window).first { $0 <= available && standsAlone(words, from: 0, to: $0) }
+        // Keep a word of lookahead so an abbreviation doesn't close a sentence.
+        let window = remaining.prefix(min(available, limit) + 1)
+        if window.dropLast().contains(where: Self.endsSentence) {
+            let tokens = Array(window)
+            count = sentences.lengths(tokens).first { $0 < tokens.count && standsAlone(tokens, from: 0, to: $0) }
         }
-        if count == nil, now - (pendingSince ?? now) >= configuration.maxWait {
-            // Prefer the latest stable clause boundary after the budget: it gives the
-            // translator the most context while still releasing latency. Never an
-            // arbitrary word count/time slice; long unpunctuated speech waits for endpoint.
+        if count == nil && canSplit {
             let minimum = configuration.minimumClauseWords
-            count = remaining.prefix(available).indices.last { index in
+            count = stable.prefix(limit).indices.last { index in
                 index - remaining.startIndex + 1 >= minimum && Self.endsClause(remaining[index])
             }.map { $0 - remaining.startIndex + 1 }
+            if count == nil { count = longCaptions.cut(stable, live: true) }
         }
         if let count {
-            let segment = CaptionSegment(english: remaining.prefix(count).joined(separator: " "), bufferedSeconds: max(0, now - (pendingSince ?? now)))
+            let line = CaptionText.render(remaining.prefix(count))
+            let segment = obsolete.first?.revised(line) ??
+                CaptionSegment(english: line, bufferedSeconds: max(0, now - (pendingSince ?? now)))
+            if !obsolete.isEmpty {
+                // A re-decoded prefix should not freeze preview and translation
+                // until the end of a long talk. Only replace it on stable evidence.
+                for old in obsolete.dropFirst() { changes.append(.remove(old.id)) }
+                committed.removeLast(obsolete.count)
+                committedWords.removeSubrange(offset...)
+            }
             committed.append(segment); committedWords += remaining.prefix(count)
-            changes.append(.upsert(segment)); pendingSince = now
+            changes.append(.upsert(segment)); pendingSince = now; checkedStable = -1
         }
         return changes
     }
@@ -141,39 +163,51 @@ struct Segmenter {
         return flushCarry(now:now)
     }
 
-    private mutating func finish(now: Double) -> [SegmentChange] {
-        let full = words(join(lead, active))
+    private func matchingPrefix() -> (Int, ArraySlice<CaptionSegment>) {
+        if previousWords.starts(with: committedWords) { return (committedWords.count, []) }
         var offset = 0
-        var changes: [SegmentChange] = []
-        for (index, segment) in committed.enumerated() {
+        var obsolete = committed[...]
+        while let segment = obsolete.first {
             let tokens = words(segment.english)
-            if Array(full.dropFirst(offset)).starts(with: tokens) {
-                offset += tokens.count
-            } else {
-                // Keep unaffected segments and replace the entire affected suffix.
-                // This handles insertions/deletions across old boundaries without
-                // guessed word offsets, duplicated text, or stale translations.
-                let corrected = full.dropFirst(offset).joined(separator: " ")
-                if corrected.isEmpty { changes.append(.remove(segment.id)) }
-                else { changes.append(.upsert(CaptionSegment(id: segment.id, english: corrected,
-                                      created: segment.created, revision: segment.revision + 1, bufferedSeconds: segment.bufferedSeconds))) }
-                for obsolete in committed.dropFirst(index + 1) { changes.append(.remove(obsolete.id)) }
-                resetActive()
-                return changes
-            }
+            guard previousWords.dropFirst(offset).starts(with: tokens) else { break }
+            offset += tokens.count
+            obsolete = obsolete.dropFirst()
         }
-        let tailWords = Array(full.dropFirst(offset))
-        let tail = tailWords.joined(separator: " ")
+        return (offset, obsolete)
+    }
+
+    private mutating func finish(now: Double) -> [SegmentChange] {
+        let (offset, affected) = matchingPrefix()
+        var obsolete = affected
+        var changes: [SegmentChange] = []
+        let correcting = !obsolete.isEmpty
+        let tail = Array(previousWords.dropFirst(offset))
         var consumed = 0
-        for boundary in sentences.lengths(tail) where standsAlone(tailWords, from: consumed, to: boundary) {
-            let sentence = tailWords[consumed..<boundary].joined(separator: " ")
-            if !sentence.isEmpty { changes.append(.upsert(CaptionSegment(english: sentence, bufferedSeconds: max(0, now - (pendingSince ?? now))))) }
-            consumed = boundary
+        func publish(_ end: Int) {
+            let text = CaptionText.render(tail[consumed..<end])
+            if let old = obsolete.popFirst() {
+                changes.append(.upsert(old.revised(text)))
+            } else {
+                changes.append(.upsert(CaptionSegment(english: text, bufferedSeconds: max(0, now - (pendingSince ?? now)))))
+            }
+            consumed = end
         }
-        let remainder = tailWords.dropFirst(consumed).joined(separator: " ")
-        if !remainder.isEmpty {
-            carry = remainder
-            // Preserve the budget across repeated short, unpunctuated endpoints.
+        // Re-split long finals and corrected suffixes too. A short correction
+        // still replaces the affected suffix in one revision as before.
+        if correcting && tail.count <= CaptionBreaks.limit(tail[...]) {
+            if !tail.isEmpty { publish(tail.count) }
+        } else {
+            for end in sentences.lengths(tail)
+            where standsAlone(tail, from: consumed, to: end) {
+                while let n = longCaptions.cut(tail[consumed..<end], live: false) { publish(consumed + n) }
+                publish(end)
+            }
+            while let n = longCaptions.cut(tail[consumed...], live: false) { publish(consumed + n) }
+            if correcting && consumed < tail.count { publish(tail.count) }
+        }
+        for old in obsolete { changes.append(.remove(old.id)) }
+        if consumed < tail.count {
+            carry = CaptionText.render(tail[consumed...])
             carrySince = leadSince ?? now
         }
         resetActive()
@@ -182,7 +216,7 @@ struct Segmenter {
 
     private mutating func resetActive() {
         active = ""; lead = ""; leadSince = nil; committed = []; committedWords = []
-        previousWords = []; wordSince = []; pendingSince = nil
+        previousWords = []; wordSince = []; pendingSince = nil; checkedStable = -1
     }
     private mutating func flushCarry(now: Double) -> [SegmentChange] {
         guard !carry.isEmpty else { return [] }
@@ -194,19 +228,19 @@ struct Segmenter {
         guard end > start else { return false }
         if end - start >= configuration.minimumSentenceWords { return true }
         guard let last = words[end - 1].last(where: { !Self.closingMarks.contains($0) }) else { return false }
-        return last == "?" || last == "!"
+        return "?!？！".contains(last)
     }
-    private static let closingMarks: Set<Character> = ["\"", "'", "”", "’", ")", "]", "}"]
-    private static func endsSentence(_ token: String) -> Bool {
+    static let closingMarks: Set<Character> = ["\"", "'", "”", "’", ")", "]", "}", "」", "』", "）", "》", "】"]
+    static func endsSentence(_ token: String) -> Bool {
         guard let last = token.last(where: { !closingMarks.contains($0) }) else { return false }
-        return ".!?".contains(last)
+        return ".!?。！？".contains(last)
     }
-    private static func endsClause(_ token: String) -> Bool {
+    static func endsClause(_ token: String) -> Bool {
         guard let last = token.last else { return false }
-        return ",;:".contains(last)
+        return ",;:，；：、".contains(last)
     }
-    private func words(_ text: String) -> [String] { text.split(whereSeparator: \.isWhitespace).map(String.init) }
-    private func canonical(_ text: String) -> String { words(text).joined(separator: " ") }
+    private func words(_ text: String) -> [String] { CaptionText.tokenize(text) }
+    private func canonical(_ text: String) -> String { CaptionText.render(words(text)) }
     private func join(_ left: String, _ right: String) -> String { canonical(left + " " + right) }
 
 }
@@ -224,22 +258,51 @@ final class SentenceSplitter {
     }()
     private static let closing = CharacterSet(charactersIn: "\"'”’)]}")
 
-    /// Cumulative word counts at which a sentence ending in . ! or ? closes.
-    func lengths(_ text: String) -> [Int] {
-        guard !text.isEmpty else { return [] }
+    /// Cumulative token counts at which a sentence ending in . ! or ? closes.
+    /// Always increasing and within `1...tokens.count`.
+    func lengths(_ tokens: [String]) -> [Int] {
+        guard !tokens.isEmpty else { return [] }
+        if tokens.contains(where: CaptionText.containsChinese) { return chineseLengths(tokens) }
+        let text = tokens.joined(separator: " ")
+        // UTF-8 offset where each token ends in `text`.
+        var ends: [Int] = []
+        ends.reserveCapacity(tokens.count)
+        var offset = -1
+        for token in tokens { offset += 1 + token.utf8.count; ends.append(offset) }
         tokenizer.string = text
         var result: [Int] = []
-        var wordCount = 0
+        var next = 0
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            wordCount += text[range].split(whereSeparator: \.isWhitespace).count
-            let sentence = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: Self.closing)
-            if let last = sentence.last, ".!?".contains(last) {
-                result.append(wordCount)
-            }
+            let sentence = text[range]
+            guard let lastVisible = sentence.lastIndex(where: { !$0.isWhitespace }),
+                  let last = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: Self.closing).last,
+                  ".!?".contains(last) else { return true }
+            // Map the sentence end to a token end. The tokenizer can also close a
+            // sentence inside a token ("3.Next", "Ok?!Sure"): there is no word
+            // boundary to cut at, so that end is skipped. (Counting the words of
+            // each sentence instead returned counts past the last token, which
+            // crashed finish() with an out-of-range index.)
+            let end = text.utf8.distance(from: text.startIndex, to: text.index(after: lastVisible))
+            while next < ends.count, ends[next] < end { next += 1 }
+            if next < ends.count, ends[next] == end { result.append(next + 1) }
             return true
         }
         return result
+    }
+
+    /// NLTokenizer's English rules do not know Chinese marks. A Chinese or mixed
+    /// line closes after 。！？ or ?!, and after "." unless it ends an English
+    /// abbreviation ("Dr. Wang").
+    private static let abbreviations: Set<String> = ["mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e", "no", "inc", "jr", "sr"]
+    private func chineseLengths(_ tokens: [String]) -> [Int] {
+        tokens.indices.compactMap { index in
+            let token = tokens[index]
+            guard Segmenter.endsSentence(token) else { return nil }
+            let core = String(token.reversed().drop { Segmenter.closingMarks.contains($0) }.reversed())
+            if core.hasSuffix("."), Self.abbreviations.contains(core.dropLast().lowercased()) { return nil }
+            return index + 1
+        }
     }
 }
 
@@ -268,7 +331,7 @@ final class TranscriptJournal {
         try json.write(contentsOf:data); jsonDirty = true
     }
 
-    // transcript.txt holds the translated pairs in `order`. Corrections only touch
+    // transcript.txt holds every original in capture order, including untranslated lines. Corrections only touch
     // the live tail, so each change truncates at the first affected pair and
     // rewrites that suffix instead of the whole session transcript.
     private var order: [UUID] = []
@@ -277,11 +340,14 @@ final class TranscriptJournal {
     private var offsets: [UUID: UInt64] = [:]
     private var textEnd: UInt64 = 0
 
-    func upsert(_ segment: CaptionSegment) throws {
+    private var speakers: [UUID: String] = [:]
+
+    func upsert(_ segment: CaptionSegment, speaker: String? = nil) throws {
         if segments[segment.id] == nil { order.append(segment.id) }
+        if let speaker { speakers[segment.id] = speaker }
         segments[segment.id] = segment
         // A correction invalidates the pair already written for the old revision.
-        guard translations[segment.id] != nil, let position = order.lastIndex(of: segment.id) else { return }
+        guard let position = order.lastIndex(of: segment.id) else { return }
         let cut = firstOffset(from: position)
         translations.removeValue(forKey: segment.id)
         try rewriteText(from: position, at: cut)
@@ -291,10 +357,15 @@ final class TranscriptJournal {
         guard let position = order.lastIndex(of: id) else { return }
         let cut = firstOffset(from: position)
         order.remove(at: position); offsets.removeValue(forKey: id)
-        if translations.removeValue(forKey: id) != nil { try rewriteText(from: position, at: cut) }
+        translations.removeValue(forKey: id); speakers.removeValue(forKey: id)
+        try rewriteText(from: position, at: cut)
     }
-    private func pair(_ segment: CaptionSegment, _ chinese: String) -> String {
-        "[\(timestampFormatter.string(from:segment.created))]\nEnglish: \(segment.english)\n中文: \(chinese)\n\n"
+    private func pair(_ segment: CaptionSegment, _ chinese: String?) -> String {
+        let who = speakers[segment.id].map { " \($0)" } ?? ""
+        let stamp = "[\(timestampFormatter.string(from:segment.created))]\(who)\n"
+        // Chinese speech (bilingual recognizer) is kept as is, without translation.
+        if chinese == "" || (chinese == nil && CaptionText.isMostlyChinese(segment.english)) { return stamp + "中文: \(segment.english)\n\n" }
+        return stamp + "English: \(segment.english)\n中文: \(chinese ?? "暂未翻译")\n\n"
     }
     private func firstOffset(from position: Int) -> UInt64 {
         order[position...].lazy.compactMap { self.offsets[$0] }.first ?? textEnd
@@ -302,9 +373,9 @@ final class TranscriptJournal {
     private func rewriteText(from position: Int, at cut: UInt64) throws {
         var contents = Data()
         for id in order[position...] {
-            guard let segment = segments[id], let chinese = translations[id] else { offsets.removeValue(forKey: id); continue }
+            guard let segment = segments[id] else { continue }
             offsets[id] = cut + UInt64(contents.count)
-            contents.append(contentsOf: pair(segment, chinese).utf8)
+            contents.append(contentsOf: pair(segment, translations[id]).utf8)
         }
         if cut < textEnd { try text.truncate(atOffset: cut) }
         try text.seek(toOffset: cut)
@@ -320,7 +391,6 @@ final class TranscriptJournal {
                     "buffer_and_translation_seconds":segment.bufferedSeconds + latency])
         let cut = firstOffset(from: position)
         translations[segment.id] = chinese
-        // Usually nothing after this segment is written yet, so this is an append.
         try rewriteText(from: position, at: cut)
     }
 

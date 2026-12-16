@@ -2,7 +2,9 @@ import Foundation
 import CryptoKit
 
 struct LocalModelPaths: Sendable {
-    let asr: URL
+    /// Recognizer files in the order its process takes them as arguments;
+    /// empty for the cloud provider.
+    let asr: [URL]
     let translation: URL
 }
 
@@ -42,6 +44,8 @@ actor ModelStore {
     struct Descriptor: Sendable {
         enum Kind: Sendable { case asr, translation }
         let kind: Kind
+        /// The recognizer this file belongs to; nil for the shared translation model.
+        let provider: ASRProviderKind?
         let displayName: String
         let fileName: String
         let url: URL
@@ -49,31 +53,74 @@ actor ModelStore {
         let sha256: String
     }
 
+    private static let xasr = "https://huggingface.co/GilgameshWind/X-ASR-zh-en/resolve/689ff18c584d29910da37b6fe904db0c1489c9d1/deployment/models/chunk-480ms-model/"
+
     static let catalog: [Descriptor] = [
         Descriptor(
             kind:.asr,
+            provider:.local,
             displayName:"Nemotron English 0.6B",
             fileName:"nemotron-speech-streaming-en-0.6b.q8_0.gguf",
             url:URL(string:"https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/resolve/ebe59e5a817142986528bbbee5dba8db7b38ed50/nemotron-speech-streaming-en-0.6b.q8_0.gguf")!,
             bytes:699_872_960,
             sha256:"d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d"
         ),
+        // X-ASR streaming Zipformer, 480 ms chunks: encoder, decoder, joiner, tokens
+        // (the argument order of xasr-bridge).
+        Descriptor(
+            kind:.asr, provider:.bilingual, displayName:"X-ASR 中英文 · 编码器",
+            fileName:"x-asr-zh-en-480ms-encoder.onnx", url:URL(string:xasr + "encoder-480ms.onnx")!,
+            bytes:592_968_361, sha256:"0c3454033d249081df124ddcd7adaf3deca07d0b999b26f2ee5d2475d37abc74"
+        ),
+        Descriptor(
+            kind:.asr, provider:.bilingual, displayName:"X-ASR 中英文 · 解码器",
+            fileName:"x-asr-zh-en-480ms-decoder.onnx", url:URL(string:xasr + "decoder-480ms.onnx")!,
+            bytes:11_309_084, sha256:"3658368d274a5d5fd39a7ac20c46bed0ad9cfea1f0feddef30d5d89797c1f499"
+        ),
+        Descriptor(
+            kind:.asr, provider:.bilingual, displayName:"X-ASR 中英文 · 联合网络",
+            fileName:"x-asr-zh-en-480ms-joiner.onnx", url:URL(string:xasr + "joiner-480ms.onnx")!,
+            bytes:10_260_467, sha256:"03781c98165a2385024c9cecdd2b6b13310d81db23a62c7da420782c2915cf81"
+        ),
+        Descriptor(
+            kind:.asr, provider:.bilingual, displayName:"X-ASR 中英文 · 词表",
+            fileName:"x-asr-zh-en-480ms-tokens.txt", url:URL(string:xasr + "tokens.txt")!,
+            bytes:58_806, sha256:"b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c"
+        ),
         Descriptor(
             kind:.translation,
-            displayName:"Hy-MT2 1.8B Q4_K_M",
-            fileName:"Hy-MT2-1.8B-Q4_K_M.gguf",
-            url:URL(string:"https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/a0c709d9fac510f2c807aa3af52872340dc37a4a/Hy-MT2-1.8B-Q4_K_M.gguf")!,
-            bytes:1_133_080_448,
-            sha256:"dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699"
+            provider:nil,
+            displayName:"Hy-MT3 1.8B Q4_K_M",
+            fileName:"Hy-MT3-1.8B-Q4_K_M.gguf",
+            url:URL(string:"https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q4_K_M.gguf")!,
+            bytes:1_348_432_160,
+            sha256:"bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942"
         )
     ]
-    static let totalDownloadBytes = catalog.reduce(Int64(0)) { $0 + $1.bytes }
+
+    /// Only the selected recognizer is downloaded; translation always runs locally.
+    nonisolated static func required(for provider: ASRProviderKind) -> [Descriptor] {
+        catalog.filter { $0.provider == provider } + catalog.filter { $0.kind == .translation }
+    }
+    nonisolated static func downloadBytes(for provider: ASRProviderKind) -> Int64 {
+        required(for:provider).reduce(Int64(0)) { $0 + $1.bytes }
+    }
+    /// "X-ASR 中英文 + Hy-MT3 · 约 1.96 GB"
+    nonisolated static func summary(for provider: ASRProviderKind) -> String {
+        let names: String
+        switch provider {
+        case .local: names = "Nemotron English + Hy-MT3"
+        case .bilingual: names = "X-ASR 中英文 + Hy-MT3"
+        case .assemblyAI: names = "Hy-MT3 翻译模型"
+        }
+        return "\(names) · 约 \(ByteCountFormatter.string(fromByteCount:downloadBytes(for:provider),countStyle:.file))"
+    }
 
     private let directory: URL
     init(directory: URL) { self.directory = directory }
 
-    nonisolated static func modelsAreReady(in directory: URL) -> Bool {
-        catalog.allSatisfy { descriptor in
+    nonisolated static func modelsAreReady(in directory: URL, for provider: ASRProviderKind) -> Bool {
+        required(for:provider).allSatisfy { descriptor in
             let file = directory.appendingPathComponent(descriptor.fileName)
             let marker = file.appendingPathExtension("sha256")
             guard let attributes = try? FileManager.default.attributesOfItem(atPath:file.path),
@@ -84,15 +131,18 @@ actor ModelStore {
         }
     }
 
-    func ensureModels(progress: @escaping @Sendable (ModelDownloadUpdate) -> Void) async throws -> LocalModelPaths {
+    func ensureModels(for provider: ASRProviderKind,
+                      progress: @escaping @Sendable (ModelDownloadUpdate) -> Void) async throws -> LocalModelPaths {
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        let required = Self.required(for:provider)
+        let total = Self.downloadBytes(for:provider)
         var completed = Int64(0)
-        for descriptor in Self.catalog {
+        for descriptor in required {
             try Task.checkCancellation()
             let file = directory.appendingPathComponent(descriptor.fileName)
-            if try validateExisting(file,descriptor:descriptor,progress:progress,completedBefore:completed) {
+            if try validateExisting(file,descriptor:descriptor,total:total,progress:progress,completedBefore:completed) {
                 completed += descriptor.bytes
-                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"已就绪",completedBytes:completed,totalBytes:Self.totalDownloadBytes))
+                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"已就绪",completedBytes:completed,totalBytes:total))
                 continue
             }
             try checkDiskSpace(required:descriptor.bytes)
@@ -100,11 +150,11 @@ actor ModelStore {
             try? FileManager.default.removeItem(at:staging)
             let completedBefore = completed
             let operation = ModelDownloadOperation(source:descriptor.url,destination:staging) { received in
-                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"下载中",completedBytes:completedBefore + min(received,descriptor.bytes),totalBytes:Self.totalDownloadBytes))
+                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"下载中",completedBytes:completedBefore + min(received,descriptor.bytes),totalBytes:total))
             }
             do {
                 try await operation.run()
-                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"正在校验",completedBytes:completed + descriptor.bytes,totalBytes:Self.totalDownloadBytes))
+                progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"正在校验",completedBytes:completed + descriptor.bytes,totalBytes:total))
                 try verify(staging,descriptor:descriptor)
                 if FileManager.default.fileExists(atPath:file.path) { try FileManager.default.removeItem(at:file) }
                 try FileManager.default.moveItem(at:staging,to:file)
@@ -115,15 +165,14 @@ actor ModelStore {
             }
             completed += descriptor.bytes
         }
-        let asr = Self.catalog.first { $0.kind == .asr }!
-        let translation = Self.catalog.first { $0.kind == .translation }!
+        let path = { (descriptor: Descriptor) in self.directory.appendingPathComponent(descriptor.fileName) }
         return LocalModelPaths(
-            asr:directory.appendingPathComponent(asr.fileName),
-            translation:directory.appendingPathComponent(translation.fileName)
+            asr:required.filter { $0.kind == .asr }.map(path),
+            translation:path(required.first { $0.kind == .translation }!)
         )
     }
 
-    private func validateExisting(_ file: URL, descriptor: Descriptor,
+    private func validateExisting(_ file: URL, descriptor: Descriptor, total: Int64,
                                   progress: @escaping @Sendable (ModelDownloadUpdate) -> Void,
                                   completedBefore: Int64) throws -> Bool {
         guard FileManager.default.fileExists(atPath:file.path) else { return false }
@@ -132,7 +181,7 @@ actor ModelStore {
         let marker = file.appendingPathExtension("sha256")
         if let saved = try? String(contentsOf:marker,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines),
            saved == descriptor.sha256 { return true }
-        progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"正在校验已有文件",completedBytes:completedBefore,totalBytes:Self.totalDownloadBytes))
+        progress(ModelDownloadUpdate(modelName:descriptor.displayName,phase:"正在校验已有文件",completedBytes:completedBefore,totalBytes:total))
         do {
             try verify(file,descriptor:descriptor)
             try Data((descriptor.sha256 + "\n").utf8).write(to:marker,options:.atomic)
@@ -181,7 +230,7 @@ private final class ModelDownloadOperation: NSObject, URLSessionDownloadDelegate
     private var completed = false
     private var reportedBytes: Int64 = 0
     /// didWriteData fires every few KB; each report becomes a main-actor task and a
-    /// SwiftUI update, so report only every 4 MiB (~450 updates for 1.8 GB).
+    /// SwiftUI update, so report only every 4 MiB (~490 updates for 2.05 GB).
     private static let progressStep: Int64 = 4 * 1024 * 1024
 
     init(source: URL, destination: URL, progress: @escaping @Sendable (Int64) -> Void) {

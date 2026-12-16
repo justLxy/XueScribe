@@ -44,10 +44,16 @@ final class ASRProcess: ASRProvider, @unchecked Sendable {
     private var closed = false
     var event: ((ASREvent) -> Void)?
     var failure: ((String) -> Void)?
-    init(resources: URL, model: URL, log: URL) throws {
+    /// Nemotron takes one GGUF file; X-ASR takes encoder, decoder, joiner and tokens.
+    /// Both bridges speak the same stdin PCM / stdout JSON-lines protocol.
+    convenience init(provider: ASRProviderKind, resources: URL, models: [URL], log: URL) throws {
+        let bridge = provider == .bilingual ? "Runtime/sherpa/bin/xasr-bridge" : "Runtime/nemo/bin/asr-bridge"
+        try self.init(executable:resources.appendingPathComponent(bridge),arguments:models.map(\.path),log:log)
+    }
+    init(executable: URL, arguments: [String], log: URL) throws {
         signal(SIGPIPE, SIG_IGN)
-        process.executableURL = resources.appendingPathComponent("Runtime/nemo/bin/asr-bridge")
-        process.arguments = [model.path]
+        process.executableURL = executable
+        process.arguments = arguments
         process.standardInput = input; process.standardOutput = output
         FileManager.default.createFile(atPath: log.path, contents: nil)
         process.standardError = try FileHandle(forWritingTo: log)
@@ -105,10 +111,12 @@ final class Translator {
     private let token = UUID().uuidString
     private var port = 0
     private var glossaryMatcher = GlossaryMatcher("")
-    private var session: URLSession = {
+    private let session: URLSession
+    init(session: URLSession? = nil) {
+        if let session { self.session = session; return }
         let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForRequest = 12; c.timeoutIntervalForResource = 15
-        return URLSession(configuration: c)
-    }()
+        self.session = URLSession(configuration: c)
+    }
     func start(resources: URL, model: URL, log: URL) async throws {
         // Obtain an unused loopback port; child startup verifies binding through authenticated health.
         let fd = socket(AF_INET, SOCK_STREAM, 0)

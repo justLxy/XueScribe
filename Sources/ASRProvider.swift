@@ -12,20 +12,41 @@ protocol ASRProvider: AnyObject {
 }
 
 enum ASRProviderKind: String, CaseIterable, Identifiable {
-    case local, assemblyAI
+    case local, bilingual, assemblyAI
     var id: String { rawValue }
     static var initialSelection: Self {
+        selection(for: UserDefaults.standard.string(forKey: "appMode") ?? "meeting")
+    }
+    static func selection(for mode: String, defaults: UserDefaults = .standard) -> Self {
         if CommandLine.arguments.contains("--headless"),
            let raw = ProcessInfo.processInfo.environment["XUESCRIBE_TEST_PROVIDER"], let kind = Self(rawValue:raw) { return kind }
-        return Self(rawValue:UserDefaults.standard.string(forKey:"asrProvider") ?? "local") ?? .local
+        if let saved = defaults.string(forKey: "asrProvider"), let kind = Self(rawValue: saved) { return kind }
+        return mode == "transcription" ? .local : .bilingual
     }
     var title: String {
         switch self {
         case .local: return "Nemotron 3 English — Local"
+        case .bilingual: return "X-ASR 中英文 — Local"
         case .assemblyAI: return "AssemblyAI Universal-3.5 Pro — Cloud"
         }
     }
-    var shortTitle: String { self == .local ? "Local" : "Cloud" }
+    var shortTitle: String {
+        switch self {
+        case .local: return "英文 · Nemotron"
+        case .bilingual: return "中英 · X-ASR"
+        case .assemblyAI: return "英文 · AssemblyAI"
+        }
+    }
+    /// Audio never leaves the Mac.
+    var isLocal: Bool { self != .assemblyAI }
+    /// Shown while the recognizer starts.
+    var loadingStatus: String {
+        switch self {
+        case .local: return "正在加载 Nemotron English · Metal"
+        case .bilingual: return "正在加载 X-ASR 中英文 · CPU"
+        case .assemblyAI: return "正在连接 AssemblyAI · 云端 ASR"
+        }
+    }
 }
 
 /// Pure wire adaptation, also exercised without credentials by regression tests.

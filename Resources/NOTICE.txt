@@ -4,8 +4,17 @@ Nemotron Speech Streaming English model
 Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
 See Licenses/NVIDIA-English-Model-License.html for the complete terms.
 
-Hy-MT2 model
+Hy-MT3 model
 Copyright (C) 2026 Tencent. All rights reserved.
-See Licenses/Hy-MT2-LICENSE.txt for the complete terms.
+See Licenses/Hy-MT3-LICENSE.txt for the complete terms.
+
+X-ASR zh-en model (GilgameshWind/X-ASR-zh-en)
+Licensed under the Apache License 2.0; downloaded on first use, not bundled.
+
+sherpa-onnx (k2-fsa)
+Licensed under the Apache License 2.0. See Licenses/sherpa-onnx-LICENSE.txt.
+
+ONNX Runtime
+Copyright (c) Microsoft Corporation. MIT License. See Licenses/onnxruntime-LICENSE.txt.
 
 Additional runtime notices and licenses are included in the app bundle.

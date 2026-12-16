@@ -12,208 +12,359 @@ struct FontSizeControl: View {
     let title:String
     @Binding var size:Double
     var body: some View {
-        HStack {
-            Text(title).frame(width:70,alignment:.leading)
-            Slider(value:$size,in:8...72,step:1).accessibilityLabel(title)
-            Text("\(Int(size.rounded())) pt").monospacedDigit().frame(width:48)
-            Stepper(title,value:$size,in:8...72,step:1).labelsHidden()
+        LabeledContent(title) {
+            HStack(spacing:8) {
+                Slider(value:Binding(get:{ size },set:{ size = $0.rounded() }),in:8...72).accessibilityLabel(title)
+                Text("\(Int(size.rounded())) pt").monospacedDigit().foregroundStyle(.secondary).frame(width:44,alignment:.trailing)
+                Stepper(title,value:$size,in:8...72,step:1).labelsHidden()
+            }
         }
     }
 }
 
+/// Small secondary explanation under a settings section; wraps instead of widening the window.
+struct SettingsNote: View {
+    let text:String
+    init(_ text:String) { self.text = text }
+    var body: some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+    }
+}
+
+/// Multi-line prompt editor that fits a grouped form row.
+struct PromptEditor: View {
+    @Binding var text:String
+    var minHeight:CGFloat = 90
+    var maxHeight:CGFloat = 220
+    var monospaced = true
+    var body: some View {
+        TextEditor(text:$text)
+            .font(monospaced ? .system(size:12,design:.monospaced) : .system(size:13))
+            .scrollContentBackground(.hidden)
+            .frame(minHeight:minHeight,maxHeight:max(minHeight,maxHeight))
+            .padding(6)
+            .background(.quaternary.opacity(0.6),in:RoundedRectangle(cornerRadius:6))
+    }
+}
+
+/// Settings window: one tab per topic, each a grouped form that follows the window width.
 struct PreferencesView: View {
     @ObservedObject var model:AppModel
     var body: some View {
-        ScrollView {
-        VStack(alignment:.leading,spacing:20) {
-            HStack(spacing:14) {
-                Image(nsImage:NSApp.applicationIconImage)
-                    .resizable().scaledToFit().frame(width:52,height:52)
-                    .accessibilityHidden(true)
-                VStack(alignment:.leading,spacing:3) {
-                    HStack(alignment:.firstTextBaseline,spacing:8) {
-                        Text("雪笺").font(.system(size:25,weight:.semibold))
-                        Text("XueScribe").font(.system(size:13,weight:.medium)).foregroundStyle(.secondary)
-                    }
-                    Text("Turn speech into text, quietly.").font(.system(size:13)).foregroundStyle(.secondary)
-                    Text("作者 · 吕宣谊").font(.system(size:11)).foregroundStyle(.secondary)
-                    Text("微信 · yukiyah").font(.system(size:11)).foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            Form {
-                Picker("显示模式",selection:$model.displayMode) { Text("单句字幕").tag("single"); Text("长段转录与翻译").tag("history") }
-                if model.displayMode == "history" {
-                    Picker("窗口保留记录",selection:$model.historyLimit) { Text("50 段").tag(50); Text("100 段").tag(100); Text("300 段").tag(300); Text("1000 段").tag(1000) }
-                    Text("上滚暂停跟随，可回看英中记录；完整 transcript 始终保存。").font(.caption).foregroundStyle(.secondary)
-                }
-                Picker("ASR Provider",selection:Binding(get:{ model.provider },set:{ model.selectProvider($0) })) {
-                    ForEach(ASRProviderKind.allCases) { kind in Text(kind.title).tag(kind) }
-                }.disabled(model.busy || model.switchingSource)
-                Text(model.provider == .local ? "音频与中文翻译均在本机处理。" : "音频实时发送至 AssemblyAI；中文仍由本机 Hy-MT2 翻译。")
-                    .font(.caption).foregroundStyle(.secondary)
-                VStack(alignment:.leading,spacing:6) {
-                    HStack(spacing:7) {
-                        Image(systemName:model.modelsReady ? "checkmark.circle.fill" : "arrow.down.circle")
-                            .foregroundStyle(model.modelsReady ? Color.green : Color.secondary)
-                        Text(model.modelsReady ? "两个本地模型已下载并通过校验" : "首次开始时自动下载两个开源模型 · 约 1.7 GB")
-                        Spacer()
-                    }
-                    if let progress = model.modelDownloadProgress {
-                        ProgressView(value:progress)
-                        Text(model.modelDownloadStatus).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("模型保存在 Application Support/XueScribe/Models，不包含在 App 内；删除该目录后会在下次开始时重新下载。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                VStack(alignment:.leading,spacing:7) {
-                    HStack {
-                        SecureField(model.hasAssemblyAIKey ? "已保存；输入新 Key 可替换" : "粘贴 AssemblyAI API Key",text:$model.assemblyAIKeyDraft)
-                            .textFieldStyle(.roundedBorder)
-                        Button("保存 Key") {
-                            do {
-                                try model.saveAssemblyAIKey(model.assemblyAIKeyDraft)
-                            } catch { model.assemblyAIKeyMessage = error.localizedDescription }
-                        }.disabled(model.assemblyAIKeyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                        if model.hasAssemblyAIKey {
-                            Button("删除",role:.destructive) {
-                                do {
-                                    try model.deleteAssemblyAIKey()
-                                } catch { model.assemblyAIKeyMessage = error.localizedDescription }
-                            }
+        TabView {
+            GeneralSettings(model:model).tabItem { Label("通用",systemImage:"gearshape") }
+            CaptionSettings(model:model).tabItem { Label("字幕",systemImage:"captions.bubble") }
+            AssistantSettings(assistant:model.assistant).tabItem { Label("AI 回答",systemImage:"sparkles") }
+            KnowledgeSettings(assistant:model.assistant).tabItem { Label("资料与 Prompt",systemImage:"doc.text") }
+            QuizSettings(capture:model.quickCapture,assistant:model.assistant).tabItem { Label("问答与截图",systemImage:"checklist") }
+        }
+        .padding(.top,6)
+        .frame(minWidth:600,idealWidth:660,minHeight:520,idealHeight:680)
+    }
+}
+
+struct GeneralSettings: View {
+    @ObservedObject var model:AppModel
+    @AppStorage(MenuBarIcon.defaultsKey) private var menuBarIcon = MenuBarIcon.fallback.rawValue
+    private var modeNote: String {
+        switch model.appMode {
+        case "meeting": return "同时识别系统音频（对方）和麦克风（我）并标注说话人，可随时让 AI 生成回答。不戴耳机也可以：扬声器回声会被自动静音。"
+        case "quiz": return "不采集音频，窗口只剩答案区和一条输入栏。输入题目或截图后只返回最终答案；切回其他模式自动恢复布局，进入前若在转录会自动继续。"
+        default: return "只识别一路音频（麦克风或系统音频），显示双语字幕。"
+        }
+    }
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing:14) {
+                    Image(nsImage:NSApp.applicationIconImage).resizable().scaledToFit().frame(width:44,height:44)
+                        .accessibilityHidden(true)
+                    VStack(alignment:.leading,spacing:2) {
+                        HStack(alignment:.firstTextBaseline,spacing:8) {
+                            Text("雪笺").font(.system(size:20,weight:.semibold))
+                            Text("XueScribe").font(.system(size:12,weight:.medium)).foregroundStyle(.secondary)
                         }
+                        Text("Turn speech into text, quietly.").font(.system(size:12)).foregroundStyle(.secondary)
+                        Text("作者 · 吕宣谊　微信 · yukiyah").font(.system(size:11)).foregroundStyle(.tertiary)
                     }
-                    Text(model.assemblyAIKeyMessage.isEmpty ? (model.hasAssemblyAIKey ? "Cloud Key 已保存在仅当前账户可读的本机文件中，不会写入偏好设置或日志。" : "只有选择 Cloud 时才会使用；默认 Local 不需要 Key。") : model.assemblyAIKeyMessage)
-                        .font(.caption).foregroundStyle(model.assemblyAIKeyMessage.hasPrefix("无法") ? Color.red : Color.secondary)
                 }
-                Picker("音频来源",selection:Binding(get:{ model.source },set:{ model.selectSource($0) })) { Text("麦克风").tag("microphone"); Text("Mac 系统音频").tag("system") }.disabled(model.busy || model.switchingSource)
-                HStack { Text("背景不透明度"); Slider(value:$model.opacity,in:0...1); Text("\(Int(model.opacity*100))%").monospacedDigit().frame(width:40) }
+                .padding(.vertical,2)
+            }
+            Section {
+                Picker("模式",selection:Binding(get:{ model.appMode },set:{ model.selectAppMode($0) })) {
+                    Text("转录").tag("transcription")
+                    Text("会议").tag("meeting")
+                    Text("问答（极简）").tag("quiz")
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.busy || model.switchingSource || model.stopping)
+            } footer: { SettingsNote(modeNote) }
+            Section {
+                LabeledContent("背景不透明度") {
+                    HStack(spacing:8) {
+                        Slider(value:$model.opacity,in:0...1)
+                        Text("\(Int(model.opacity*100))%").monospacedDigit().foregroundStyle(.secondary).frame(width:40,alignment:.trailing)
+                    }
+                }
+                Toggle("低透明度时隐蔽控件",isOn:$model.stealthChrome)
                 Picker("外观",selection:$model.appearance) {
                     Text("跟随系统").tag("system")
                     Text("浅色").tag("light")
                     Text("深色").tag("dark")
                 }
-                Toggle("显示 AI 回答面板",isOn:$model.showAssistantPane)
-                FontSizeControl(title:"中文字号",size:$model.fontSize)
-                FontSizeControl(title:"英文字号",size:$model.englishFontSize)
-                Toggle("显示英文（包含即时 partial）",isOn:$model.showEnglish)
-                Toggle("显示简体中文",isOn:$model.showChinese)
                 Toggle("始终置顶",isOn:$model.onTop)
                 Toggle("点击穿透（从菜单栏关闭）",isOn:$model.clickThrough)
                 Toggle("屏幕共享 / 截屏时隐藏窗口",isOn:$model.hideFromCapture)
-                Text("使用 macOS 原生的窗口捕获排除（NSWindow.sharingType = none），本机照常显示和操作。是否生效取决于会议软件的采集方式，不能保证所有共享场景都隐藏；最稳妥的方式是只共享某个窗口或应用，而不是整个屏幕。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Picker("菜单栏图标",selection:$menuBarIcon) {
+                    ForEach(MenuBarIcon.allCases) { icon in Label(icon.title,systemImage:icon.symbol).tag(icon.rawValue) }
+                }
+            } header: { Text("窗口") } footer: {
+                SettingsNote("不透明度低于 \(Int(AppModel.stealthOpacityThreshold*100))% 时，按钮等控件去色并隐藏，鼠标靠近才逐渐浮现。共享隐藏使用 macOS 的窗口捕获排除，是否生效取决于会议软件；最稳妥的是只共享某个窗口。")
             }
-            Divider()
-            AssistantSettings(assistant:model.assistant)
-            Divider()
-            VStack(alignment:.leading,spacing:8) {
-                Text("课程术语表").font(.headline)
-                Text("每行：English = 中文。仅匹配当前英文的术语会发送给本地翻译模型。").font(.caption).foregroundStyle(.secondary)
-                TextEditor(text:$model.glossary).font(.system(size:13,design:.monospaced)).frame(height:120).scrollContentBackground(.hidden).padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
+            Section {
+                LabeledContent("显示 / 隐藏窗口",value:"⌥⌘S")
+                LabeledContent("会议 · 根据当前转录回答",value:"⌥⌘A")
+                if !model.answerHotKeyMessage.isEmpty { SettingsNote(model.answerHotKeyMessage) }
+                LabeledContent("截图提问 · 追加 · 清空",value:"⌥1 · ⌥2 · ⌥3")
+            } header: { Text("快捷键") } footer: { SettingsNote("截图快捷键在「问答与截图」中设置。拖动窗口空白处移动，拖动边缘缩放。") }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct CaptionSettings: View {
+    @ObservedObject var model:AppModel
+    private var providerNote: String {
+        switch model.provider {
+        case .local: return "英文识别与中文翻译均在本机处理。"
+        case .bilingual: return "中英文混合识别与翻译均在本机处理；英文句子译为中文，中文句子直接显示。"
+        case .assemblyAI: return "音频实时发送至 AssemblyAI；中文仍由本机 Hy-MT3 翻译。"
+        }
+    }
+    var body: some View {
+        Form {
+            Section {
+                Picker("显示模式",selection:$model.displayMode) { Text("单句字幕").tag("single"); Text("长段转录与翻译").tag("history") }
+                if model.displayMode == "history" {
+                    Picker("窗口保留记录",selection:$model.historyLimit) { Text("50 段").tag(50); Text("100 段").tag(100); Text("300 段").tag(300); Text("1000 段").tag(1000) }
+                }
+                FontSizeControl(title:"中文字号",size:$model.fontSize)
+                FontSizeControl(title:"英文字号",size:$model.englishFontSize)
+                Toggle("显示识别原文（含实时字幕）",isOn:$model.showEnglish)
+                Toggle("显示简体中文",isOn:$model.showChinese)
+                if model.meetingMode { Toggle("显示 AI 回答面板",isOn:$model.showAssistantPane) }
+            } header: { Text("显示") } footer: {
+                if model.displayMode == "history" { SettingsNote("上滚暂停跟随，可回看英中记录；完整记录始终保存。") }
             }
-            HStack {
-                Button("打开双语记录") { model.openTranscripts() }
-                Button("测试示例音频") { model.start(sampleSeconds:24) }.disabled(model.running || model.busy)
-                Spacer()
-                Button(model.running || model.busy ? "停止" : "开始字幕") { model.toggle() }.buttonStyle(.borderedProminent).tint(.mint)
+            Section {
+                Picker("识别服务",selection:Binding(get:{ model.provider },set:{ model.selectProvider($0) })) {
+                    ForEach(ASRProviderKind.allCases) { kind in Text(kind.title).tag(kind) }
+                }.disabled(model.busy || model.switchingSource || model.stopping)
+                if model.appMode == "transcription" {
+                    Picker("音频来源",selection:Binding(get:{ model.source },set:{ model.selectSource($0) })) {
+                        Text("麦克风").tag("microphone"); Text("Mac 系统音频").tag("system")
+                    }.disabled(model.busy || model.switchingSource || model.stopping)
+                }
+                if model.meetingMode || model.source == "microphone" {
+                    MicrophonePicker(model: model)
+                }
+                LabeledContent("本地模型") {
+                    Label(model.modelsReady ? "已下载并通过校验" : "首次开始时自动下载 \(ModelStore.summary(for:model.provider))",
+                          systemImage:model.modelsReady ? "checkmark.circle.fill" : "arrow.down.circle")
+                        .foregroundStyle(model.modelsReady ? Color.green : Color.secondary)
+                }
+                if let progress = model.modelDownloadProgress {
+                    ProgressView(value:progress) { Text(model.modelDownloadStatus).font(.caption) }
+                }
+                if model.provider == .assemblyAI || model.hasAssemblyAIKey {
+                    LabeledContent("AssemblyAI Key") {
+                        HStack {
+                            SecureField(model.hasAssemblyAIKey ? "已保存；输入新 Key 可替换" : "粘贴 API Key",text:$model.assemblyAIKeyDraft)
+                                .textFieldStyle(.roundedBorder).labelsHidden()
+                            Button("保存") {
+                                do { try model.saveAssemblyAIKey(model.assemblyAIKeyDraft) }
+                                catch { model.assemblyAIKeyMessage = error.localizedDescription }
+                            }.disabled(model.assemblyAIKeyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                            if model.hasAssemblyAIKey {
+                                Button("删除",role:.destructive) {
+                                    do { try model.deleteAssemblyAIKey() }
+                                    catch { model.assemblyAIKeyMessage = error.localizedDescription }
+                                }
+                            }
+                        }
+                    }
+                }
+            } header: { Text("语音识别") } footer: {
+                SettingsNote(providerNote + (model.assemblyAIKeyMessage.isEmpty ? "" : " " + model.assemblyAIKeyMessage) + " 模型保存在 Application Support/XueScribe/Models，删除后下次开始时重新下载。")
             }
-            Text("⌥⌘S  隐藏 / 显示悬浮窗。拖动顶部左侧横条移动，拖动边缘缩放。系统音频开始时请选择屏幕并确认共享；仅处理音频，不保存画面。").font(.caption).foregroundStyle(.secondary)
-        }.padding(26)
-        }.frame(width:560,height: min(760, (NSScreen.main?.visibleFrame.height ?? 850)-100))
+            Section {
+                PromptEditor(text:$model.glossary,minHeight:120,maxHeight:200)
+            } header: { Text("课程术语表") } footer: { SettingsNote("每行：English = 中文。只有当前英文里出现的术语才会发送给本地翻译模型。") }
+            Section {
+                HStack {
+                    Button("打开双语记录") { model.openTranscripts() }
+                    Button("测试示例音频") { model.start(sampleSeconds:24) }.disabled(model.running || model.busy || model.quizMode)
+                    Spacer()
+                    Button(model.running || model.busy ? "停止" : "开始字幕") { model.toggle() }
+                        .buttonStyle(.borderedProminent).disabled(model.quizMode)
+                }
+            } footer: { SettingsNote("系统音频开始时请选择屏幕并确认共享；只处理音频，不保存画面。") }
+        }
+        .formStyle(.grouped)
     }
 }
 
 struct AssistantSettings: View {
     @ObservedObject var assistant: AnswerAssistant
     var body: some View {
-        VStack(alignment:.leading,spacing:10) {
-            Text("AI 回答助手 · Gemini").font(.headline)
-            Text("点击悬浮窗控制栏的 ✨，Gemini 会结合最近的转录与下方资料，生成可直接说出口的回答。转录照常进行。")
-                .font(.caption).foregroundStyle(.secondary)
-            Picker("模型",selection:$assistant.model) {
-                ForEach(AnswerModel.allCases) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).frame(width:360)
-            Text("资料会提前上传并预读进 Gemini 上下文缓存，点击时只发送转录。实测（约 3.6 万 token 资料）首字：3.8 Flash 约 3–5 秒，3.5 Flash-Lite 约 2 秒。")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                SecureField(assistant.hasKey ? "已保存；输入新 Key 可替换" : "粘贴 Gemini API Key",text:$assistant.keyDraft)
-                    .textFieldStyle(.roundedBorder)
-                Button("保存 Key") { assistant.saveKey() }
-                    .disabled(assistant.keyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                if assistant.hasKey { Button("删除",role:.destructive) { assistant.deleteKey() } }
-            }
-            Text(assistant.keyMessage.isEmpty ? (assistant.hasKey ? "Key 保存在仅当前账户可读的本机文件中。" : "需要 Gemini API Key 才能生成回答。") : assistant.keyMessage)
-                .font(.caption).foregroundStyle(assistant.keyMessage.hasPrefix("无法") ? Color.red : Color.secondary)
-            Picker("默认回答长度",selection:$assistant.mode) {
-                ForEach(AnswerMode.allCases) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).frame(width:300)
-            HStack {
-                Text("参考资料 · \(assistant.documents.count) 个").font(.subheadline.weight(.medium))
-                Spacer()
-                Button("添加文件…") { chooseFiles() }
-            }
-            if !assistant.cacheStatus.isEmpty {
-                Label(assistant.cacheStatus,systemImage:assistant.cacheStatus.hasPrefix("资料已预读") ? "bolt.fill" : "info.circle")
-                    .font(.caption).foregroundStyle(assistant.cacheStatus.hasPrefix("预读失败") ? Color.orange : Color.secondary)
-            }
-            if assistant.documents.isEmpty {
-                Text("尚未添加。支持 Gemini 可读取的格式：PDF、Word (docx)、Excel (xlsx/xls)、PowerPoint (pptx)、ODT、RTF、Markdown、CSV、JSON、HTML 与各类文本/代码，图片 (PNG/JPG/HEIC/WebP/GIF…)，音频 (MP3/WAV/M4A/FLAC…) 和视频 (MP4/MOV/WebM…)，单个文件不超过 2 GB。添加后会提前上传，过期前自动重新上传；音视频越长，回答越慢。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(assistant.documents) { document in
-                HStack(spacing:10) {
-                    Image(systemName:document.symbol).foregroundStyle(.secondary).frame(width:18)
-                    VStack(alignment:.leading,spacing:2) {
-                        Text(document.name).lineLimit(1).truncationMode(.middle)
-                        Text(assistant.status(of:document)).font(.caption).foregroundStyle(.secondary)
+        Form {
+            Section {
+                Picker("调用方式",selection:$assistant.backend) {
+                    ForEach(GeminiBackend.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented)
+                if assistant.backend == .studio {
+                    LabeledContent("API Key") {
+                        HStack {
+                            SecureField(assistant.hasKey ? "已保存；输入新 Key 可替换" : "粘贴 Gemini API Key",text:$assistant.keyDraft)
+                                .textFieldStyle(.roundedBorder).labelsHidden()
+                            Button("保存") { assistant.saveKey() }
+                                .disabled(assistant.keyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                            if assistant.hasKey { Button("删除",role:.destructive) { assistant.deleteKey() } }
+                        }
+                    }
+                } else {
+                    LabeledContent("GCP 项目") {
+                        TextField(assistant.detectedProject.isEmpty ? "留空则使用 gcloud 当前项目" : "留空则使用：\(assistant.detectedProject)",text:$assistant.project)
+                            .textFieldStyle(.roundedBorder).labelsHidden()
+                    }
+                }
+                HStack(alignment:.top) {
+                    if !assistant.connectionStatus.isEmpty {
+                        Text(assistant.connectionStatus).font(.caption)
+                            .foregroundStyle(assistant.connectionStatus.hasPrefix("✗") ? Color.red : Color.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
                     }
                     Spacer()
-                    Button { NSWorkspace.shared.open(assistant.localURL(document)) } label: { Image(systemName:"eye") }
-                        .buttonStyle(.borderless).help("查看")
-                    Button(role:.destructive) { assistant.remove(document) } label: { Image(systemName:"trash") }
-                        .buttonStyle(.borderless).help("删除")
+                    Button("测试连接") { assistant.testConnection() }
+                        .disabled(assistant.testingConnection || (assistant.backend == .studio && !assistant.hasKey))
                 }
-                .padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
+            } header: { Text("连接") } footer: {
+                SettingsNote(assistant.backend == .studio
+                    ? (assistant.keyMessage.isEmpty ? "费用从 AI Studio Key 所在账号扣除。Key 保存在仅当前账户可读的本机文件中。" : assistant.keyMessage)
+                    : "计入 GCP 项目的结算账号（可用教育额度），使用终端里 gcloud auth login 登录的账号。")
             }
-            if !assistant.libraryMessage.isEmpty {
-                HStack {
-                    Text(assistant.libraryMessage).font(.caption).foregroundStyle(Color.red)
-                    Button("重试") { assistant.syncInBackground() }.controlSize(.small)
-                }
-            }
-            Text("自定义 Prompt").font(.subheadline.weight(.medium)).padding(.top,4)
-            Text("额外的回答要求，每次点击 ✨ 时与参考资料、最近转录一起发送。没有资料也可以单独使用。例如：我在面试数据科学岗位；回答时多提和用户增长相关的经历。")
-                .font(.caption).foregroundStyle(.secondary)
-            TextEditor(text:$assistant.customPrompt).font(.system(size:13)).frame(height:90)
-                .scrollContentBackground(.hidden).padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-            DisclosureGroup("内置回答规则（可修改）") {
-                VStack(alignment:.leading,spacing:6) {
-                    Text("这是发送给 Gemini 的基础指令，包含问题识别、不编造经历、语言匹配和「【中文翻译】」输出格式（删掉最后一条规则即不再附中文翻译）。自定义 Prompt 会追加在它之后；长度要求放在每次请求的最后，最容易被遵守。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text:$assistant.basePrompt).font(.system(size:12,design:.monospaced)).frame(height:240)
-                        .scrollContentBackground(.hidden).padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-                    Text("Short 长度规则（每次请求最后发送）").font(.caption.weight(.medium)).padding(.top,4)
-                    TextEditor(text:$assistant.shortRule).font(.system(size:12,design:.monospaced)).frame(height:48)
-                        .scrollContentBackground(.hidden).padding(6).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-                    Text("Detailed 长度规则").font(.caption.weight(.medium))
-                    TextEditor(text:$assistant.detailedRule).font(.system(size:12,design:.monospaced)).frame(height:48)
-                        .scrollContentBackground(.hidden).padding(6).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-                    HStack {
-                        Spacer()
-                        Button("全部恢复默认") {
-                            assistant.basePrompt = AnswerPrompt.defaultSystem
-                            assistant.shortRule = AnswerPrompt.defaultShortRule
-                            assistant.detailedRule = AnswerPrompt.defaultDetailedRule
+            Section {
+                ForEach(AnswerModel.allCases) { item in
+                    HStack(spacing:12) {
+                        Toggle(isOn:Binding(get:{ assistant.isSelected(item) },set:{ assistant.setModel(item,enabled:$0) })) {
+                            VStack(alignment:.leading,spacing:1) {
+                                Text(item.title)
+                                Text(item.speedNote).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
-                        .disabled(assistant.basePrompt == AnswerPrompt.defaultSystem && assistant.shortRule == AnswerPrompt.defaultShortRule && assistant.detailedRule == AnswerPrompt.defaultDetailedRule)
+                        .toggleStyle(.checkbox)
+                        .disabled((assistant.isSelected(item) && assistant.selectedModels.count == 1)
+                                  || (item.isPartner && assistant.backend == .studio))
+                        .help(item.isPartner && assistant.backend == .studio ? "DeepSeek 只能通过 Vertex AI 调用" : "")
+                        Spacer(minLength:8)
+                        Picker("思考强度",selection:Binding(get:{ assistant.thinking(for:item) },set:{ assistant.setThinking($0,for:item) })) {
+                            ForEach(item.supportedThinking) { Text(item.thinkingTitle($0)).tag($0) }
+                        }
+                        .labelsHidden().pickerStyle(.segmented).fixedSize()
+                        .help("思考强度会影响等待时间，复杂问题可尝试提高一档")
                     }
-                }.padding(.top,6)
+                }
+                if assistant.selectedModels.contains(where:\.isDeepReasoning) {
+                    Toggle("Hydrogen / Neon 繁忙时自动改用 3.8 Flash",isOn:$assistant.flashFallback)
+                }
+            } header: { Text("回答模型") } footer: {
+                SettingsNote("可多选并行回答。实时会议可先用低思考，复杂问题再提高强度。Gemini Flash 系列中仅 3.5 支持极简。Flash 系列支持资料预读缓存，Hydrogen / Neon 不支持。DeepSeek 走 Vertex 的第三方模型服务（用 GCP 项目结算），官方 API 方式下不可选；它能看截图，参考资料会在本机转成文字后发送（音视频跳过）；关掉思考更快但容易答错。")
             }
-            Text("英文回答会由 Gemini 在同一次回复中紧接着附上简体中文翻译（显示在英文下方）；中文回答不重复翻译。")
-                .font(.caption).foregroundStyle(.secondary)
+            Section {
+                Picker("默认回答长度",selection:$assistant.mode) {
+                    ForEach(AnswerMode.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented)
+                Picker("菜单栏显示回答",selection:$assistant.menuBarLength) {
+                    ForEach(MenuBarAnswerLength.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented)
+                if assistant.menuBarLength != .off {
+                    Toggle("菜单栏摘要优先显示中文翻译",isOn:$assistant.menuBarPrefersTranslation)
+                }
+            } header: { Text("回答显示") } footer: {
+                SettingsNote("回答会实时显示在菜单栏的雪笺图标旁，点击图标可查看完整回答、复制或重新生成。英文回答会附简体中文翻译。")
+            }
         }
+        .formStyle(.grouped)
+    }
+}
+
+struct KnowledgeSettings: View {
+    @ObservedObject var assistant: AnswerAssistant
+    var body: some View {
+        Form {
+            Section {
+                if assistant.documents.isEmpty {
+                    Text("尚未添加参考资料").foregroundStyle(.secondary)
+                }
+                ForEach(assistant.documents) { document in
+                    HStack(spacing:10) {
+                        Image(systemName:document.symbol).foregroundStyle(.secondary).frame(width:18)
+                        VStack(alignment:.leading,spacing:1) {
+                            Text(document.name).lineLimit(1).truncationMode(.middle)
+                            Text(assistant.status(of:document)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { NSWorkspace.shared.open(assistant.localURL(document)) } label: { Image(systemName:"eye") }
+                            .buttonStyle(.borderless).help("查看")
+                        Button(role:.destructive) { assistant.remove(document) } label: { Image(systemName:"trash") }
+                            .buttonStyle(.borderless).help("删除")
+                    }
+                }
+                if !assistant.libraryMessage.isEmpty {
+                    HStack {
+                        Text(assistant.libraryMessage).font(.caption).foregroundStyle(Color.red)
+                        Spacer()
+                        Button("添加文件…") { chooseFiles() }.controlSize(.small)
+                    }
+                }
+                if !assistant.cacheStatus.isEmpty {
+                    Label(assistant.cacheStatus,systemImage:assistant.cacheStatus.contains("已预读") ? "bolt.fill" : "info.circle")
+                        .font(.caption).foregroundStyle(assistant.cacheStatus.contains("失败") ? Color.orange : Color.secondary)
+                }
+            } header: {
+                HStack {
+                    Text("参考资料 · \(assistant.documents.count) 个")
+                    Spacer()
+                    Button("添加文件…") { chooseFiles() }.controlSize(.small)
+                }
+            } footer: {
+                SettingsNote("支持 PDF、Office、Markdown、代码、图片和音视频。旧版 .xls 请先转存为 .xlsx。Office 和 Markdown 等在本机转换。官方 API 对原生文件使用上传引用；Vertex 内联文件合计上限 18 MB。")
+            }
+            Section {
+                PromptEditor(text:$assistant.customPrompt,minHeight:80,maxHeight:160,monospaced:false)
+            } header: { Text("自定义 Prompt") } footer: {
+                SettingsNote("会议模式中每次回答都会附加这段要求。例如：我在面试数据科学岗位，回答时多提用户增长相关的经历。")
+            }
+            Section {
+                PromptEditor(text:$assistant.basePrompt,minHeight:160,maxHeight:240)
+                LabeledContent("Short 长度规则") { EmptyView() }
+                PromptEditor(text:$assistant.shortRule,minHeight:44,maxHeight:80)
+                LabeledContent("Detailed 长度规则") { EmptyView() }
+                PromptEditor(text:$assistant.detailedRule,minHeight:44,maxHeight:80)
+                HStack {
+                    Spacer()
+                    Button("全部恢复默认") {
+                        assistant.basePrompt = AnswerPrompt.defaultSystem
+                        assistant.shortRule = AnswerPrompt.defaultShortRule
+                        assistant.detailedRule = AnswerPrompt.defaultDetailedRule
+                    }
+                    .disabled(assistant.basePrompt == AnswerPrompt.defaultSystem && assistant.shortRule == AnswerPrompt.defaultShortRule && assistant.detailedRule == AnswerPrompt.defaultDetailedRule)
+                }
+            } header: { Text("内置回答规则") } footer: {
+                SettingsNote("基础规则用于识别问题、约束事实和语言。自定义 Prompt 补充场景偏好。每次请求末尾附加长度和语种提示。")
+            }
+        }
+        .formStyle(.grouped)
     }
     private func chooseFiles() {
         let panel = NSOpenPanel()
@@ -224,17 +375,99 @@ struct AssistantSettings: View {
     }
 }
 
+struct QuizSettings: View {
+    @ObservedObject var capture: QuickCapture
+    @ObservedObject var assistant: AnswerAssistant
+    var body: some View {
+        Form {
+            Section {
+                Toggle("启用（会议模式与问答模式下生效）",isOn:$capture.enabled)
+                LabeledContent("⌥1",value:"截屏并立即提问（连同队列中的截图）")
+                LabeledContent("⌥2",value:"截屏加入队列，不提问")
+                LabeledContent("⌥3",value:"清空答案与截图队列")
+                if !capture.hotKeyMessage.isEmpty {
+                    Text(capture.hotKeyMessage).font(.caption).foregroundStyle(Color.orange)
+                }
+            } header: { Text("截图快捷键") } footer: {
+                SettingsNote("截图在内存中完成：不抢焦点、不改剪贴板、不写入磁盘；队列最多 \(AnswerAssistant.maxAttachments) 张。首次使用需在「系统设置 › 隐私与安全性 › 屏幕与系统录音」中允许雪笺。")
+            }
+            Section {
+                Picker("区域",selection:$capture.mode) {
+                    ForEach(QuickCapture.Mode.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented)
+                if capture.mode == .frontWindow {
+                    Toggle("浏览器裁去顶部标签栏和地址栏",isOn:$capture.cropsBrowserBar)
+                    if capture.cropsBrowserBar {
+                        LabeledContent("裁去高度") {
+                            HStack(spacing:8) {
+                                Slider(value:Binding(get:{ capture.browserTopInset },set:{ capture.browserTopInset = ($0/2).rounded()*2 }),in:0...200)
+                                Text("\(Int(capture.browserTopInset)) 点").monospacedDigit().foregroundStyle(.secondary).frame(width:48,alignment:.trailing)
+                            }
+                        }
+                    }
+                } else {
+                    LabeledContent("预设区域",value:capture.regionSummary)
+                    HStack {
+                        Spacer()
+                        if capture.region != nil { Button("清除",role:.destructive) { capture.forgetRegion() } }
+                        Button(capture.region == nil ? "框选区域…" : "重新框选…") { capture.pickRegion() }
+                    }
+                }
+            } header: { Text("截取区域") } footer: {
+                SettingsNote(capture.mode == .frontWindow
+                    ? "截取前台窗口本身，被遮挡的部分也能截全。Chrome / Edge 顶部约 80–90 点，开书签栏再加约 28；Safari 约 50–90 点。"
+                    : "框选一次后固定截取该区域；雪笺自己的窗口不会被截进去，可以直接盖在题目上方。")
+            }
+            Section {
+                LabeledContent("答案从左到右", value: assistant.selectedModels.reversed().map(\.shortTitle).joined(separator: " → "))
+            } footer: {
+                SettingsNote("每题开始时固定顺序，首选模型在最左边。全部答完且一致时只显示一个答案。… 表示等待，! 表示失败，答案右上角的 ′ 表示由 3.8 Flash 代答。")
+            }
+            Section {
+                PromptEditor(text:$assistant.quizPrompt,minHeight:160,maxHeight:240)
+                Toggle("附带参考资料（会变慢）",isOn:$assistant.quizUsesDocuments)
+                HStack {
+                    Spacer()
+                    Button("恢复默认") { assistant.quizPrompt = AnswerPrompt.quizSystem }
+                        .disabled(assistant.quizPrompt == AnswerPrompt.quizSystem)
+                }
+            } header: { Text("极简问答 Prompt") } footer: {
+                SettingsNote("问答模式专用指令：不带对话转录和自定义 Prompt，只输出最终答案。模型与思考强度在「AI 回答」中设置。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
 @MainActor
 final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
     lazy var model = AppModel()
     var panel:SubtitlePanel!
     var settings:NSWindow?
     var item:NSStatusItem!
+    /// Status-menu mode entries; quiz mode has no toolbar, so this is where modes switch.
+    private var modeItems:[(mode:String,item:NSMenuItem)] = []
+    var menuBarAnswer:MenuBarAnswerController?
     var hotKey:EventHotKeyRef?
+    private var answerHotKey: EventHotKeyRef?
+    private var wantsAnswerHotKey = false
+    /// ⌥1 send · ⌥2 queue · ⌥3 clear; registered only while capture hotkeys are active.
+    var captureHotKeys:[EventHotKeyRef] = []
     var handler:EventHandlerRef?
     var terminationSignals:[DispatchSourceSignal] = []
+    private var preZoomFrame: NSRect?
+    /// Quiz mode keeps its own compact frame, so switching modes restores each layout.
+    private var layoutIsQuiz = false
+    private var frameName: String { layoutIsQuiz ? "XueScribe.Quiz" : "XueScribe.Subtitles" }
     func applicationDidFinishLaunching(_ notification:Notification) {
+        if CommandLine.arguments.contains("--mic-selftest") { runMicrophoneSelfTest(); return }
+        if CommandLine.arguments.contains("--capture-selftest") { runCaptureSelfTest(); return }
+        if let i = CommandLine.arguments.firstIndex(of:"--settings-snapshot"), i+1 < CommandLine.arguments.count {
+            renderSettingsSnapshots(to:URL(fileURLWithPath:CommandLine.arguments[i+1])); return
+        }
         migrateLegacyPreferences()
+        CaptureShield.enabled = model.hideFromCapture
+        CaptureShield.install()
         let model = self.model
         NSApp.setActivationPolicy(.accessory)
         // A normal key-capable borderless panel lets selected SwiftUI text receive
@@ -251,20 +484,39 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         model.windowChange = { [weak self] in self?.updatePanel() }
         model.showSettings = { [weak self] in self?.openSettings() }
         model.hideWindow = { [weak self] in self?.panel.orderOut(nil) }
+        model.toggleZoom = { [weak self] in self?.toggleZoom() }
         model.quitApp = { [weak self] in self?.quit() }
         updatePanel()
         if !CommandLine.arguments.contains("--headless") { panel.orderFrontRegardless() }
         item = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName:"captions.bubble",accessibilityDescription:"雪笺")
+        item.button?.image = NSImage(systemSymbolName:MenuBarIcon.current.symbol,accessibilityDescription:MenuBarIcon.current.title)
         let menu = NSMenu()
-        add(menu,"显示 / 隐藏字幕  ⌥⌘S",#selector(togglePanel))
+        add(menu,"显示 / 隐藏窗口  ⌥⌘S",#selector(togglePanel))
+        let modeRoot = NSMenuItem(title:"模式",action:nil,keyEquivalent:"")
+        let modeMenu = NSMenu()
+        for (mode,title) in [("transcription","转录"),("meeting","会议"),("quiz","问答（极简）")] {
+            let entry = NSMenuItem(title:title,action:#selector(selectModeFromMenu(_:)),keyEquivalent:"")
+            entry.target = self; entry.representedObject = mode
+            modeMenu.addItem(entry); modeItems.append((mode,entry))
+        }
+        modeRoot.submenu = modeMenu
+        menu.addItem(modeRoot)
+        for entry in modeItems { entry.item.state = entry.mode == model.appMode ? .on : .off }
         add(menu,"开始 / 停止字幕",#selector(toggleRecording))
         add(menu,"AI 回答",#selector(generateAnswer))
+        add(menu,"框选截图区域…",#selector(pickCaptureRegion))
         add(menu,"设置与术语表…",#selector(openSettings))
         add(menu,"切换点击穿透",#selector(toggleThrough))
         add(menu,"打开双语记录",#selector(openTranscripts))
         menu.addItem(.separator()); add(menu,"关于雪笺",#selector(showAbout)); add(menu,"退出雪笺",#selector(quit),key:"q")
         item.menu = menu
+        menuBarAnswer = MenuBarAnswerController(item:item,menu:menu,assistant:model.assistant)
+        menuBarAnswer?.showWindow = { [weak self] in
+            guard let self else { return }
+            self.panel.orderFrontRegardless()
+            if self.model.meetingMode { self.model.showAssistantPane = true }
+        }
+        menuBarAnswer?.apply(hideFromCapture:model.hideFromCapture)
         if CommandLine.arguments.contains("--headless") { NSStatusBar.system.removeStatusItem(item) }
         let appMenu = NSMenu(); let root = NSMenuItem(); appMenu.addItem(root)
         let submenu = NSMenu(); root.submenu = submenu
@@ -295,20 +547,74 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         editRoot.submenu = editMenu; appMenu.addItem(editRoot)
         NSApp.mainMenu = appMenu
         var spec = EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _,_,userData in
+        InstallEventHandler(GetApplicationEventTarget(), { _,event,userData in
             guard let userData else { return noErr }
             let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
-            Task { @MainActor in delegate.togglePanel() }; return noErr
+            var pressed = EventHotKeyID()
+            GetEventParameter(event,EventParamName(kEventParamDirectObject),EventParamType(typeEventHotKeyID),nil,MemoryLayout<EventHotKeyID>.size,nil,&pressed)
+            let id = pressed.id
+            Task { @MainActor in delegate.hotKeyPressed(id) }; return noErr
         },1,&spec,Unmanaged.passUnretained(self).toOpaque(),&handler)
         let result = CommandLine.arguments.contains("--headless") ? noErr : RegisterEventHotKey(UInt32(kVK_ANSI_S),UInt32(cmdKey | optionKey),EventHotKeyID(signature:0x4C554D41,id:1),GetApplicationEventTarget(),0,&hotKey)
         if result != noErr { model.status = "全局快捷键注册失败，请使用菜单栏显示字幕" }
+        model.quickCapture.onHotKeysChange = { [weak self] in self?.updateCaptureHotKeys() }
+        updateCaptureHotKeys()
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal:sig,queue:.main)
             source.setEventHandler { [weak self] in self?.quit() }; source.resume(); terminationSignals.append(source)
         }
         let args = CommandLine.arguments
-        if let index = args.firstIndex(of:"--sample-seconds"),args.count > index+1,let seconds = Double(args[index+1]) { model.start(sampleSeconds:seconds) }
+        // --sample-file PATH plays mono f32le 16 kHz audio instead of the bundled English sample.
+        let file = args.firstIndex(of:"--sample-file").flatMap { args.count > $0+1 ? URL(fileURLWithPath:args[$0+1]) : nil }
+        let local = args.firstIndex(of:"--sample-local").flatMap { args.count > $0+1 ? URL(fileURLWithPath:args[$0+1]) : nil }
+        if let index = args.firstIndex(of:"--sample-seconds"),args.count > index+1,let seconds = Double(args[index+1]) {
+            model.start(sampleSeconds:seconds,sampleFile:file,sampleLocal:local)
+        }
+    }
+    /// `--capture-selftest`: takes one in-memory screenshot of the front window (and of the
+    /// preset region when one is saved), prints the sizes, then quits. Nothing is saved.
+    func runCaptureSelfTest() {
+        NSApp.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let capture = QuickCapture()
+            let front = ScreenGrabber.frontWindow()
+            print("capture-selftest: front window \(front.map { "\($0.id) · \($0.bundleID ?? "?")" } ?? "none")")
+            do {
+                let image = try await ScreenGrabber.captureFrontWindow(browserTopInset: capture.cropsBrowserBar ? capture.browserTopInset : nil)
+                let encoded = ImageImport.attachment(from: image, maxPixel: QuickCapture.maxPixel)
+                print("capture-selftest: front ok · \(image.width)×\(image.height) px · jpeg \(encoded?.data.count ?? 0) bytes")
+            } catch { print("capture-selftest: front failed · \(error.localizedDescription)") }
+            if let region = capture.region {
+                do {
+                    let image = try await ScreenGrabber.capture(region: region)
+                    print("capture-selftest: region ok · \(image.width)×\(image.height) px")
+                } catch { print("capture-selftest: region failed · \(error.localizedDescription)") }
+            }
+            fflush(stdout)
+            exit(0)
+        }
+    }
+    /// `--mic-selftest`: starts the microphone for ~1.5 s, prints whether audio
+    /// arrived, then quits. Nothing is recorded or saved.
+    func runMicrophoneSelfTest() {
+        NSApp.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let audio = AudioCapture()
+            let uid = UserDefaults.standard.string(forKey: Microphone.preference) ?? ""
+            do {
+                try await audio.startMicrophone(uid: uid)
+                try await Task.sleep(nanoseconds: 1_500_000_000)
+                let signal = audio.signal
+                let result = signal.frames == 0 ? "no audio" : signal.peak > 0.000001 ? "ok" : "silent"
+                print("mic-selftest: \(result) · \(audio.microphoneName) · frames=\(signal.frames) · peak=\(signal.peak)")
+            } catch {
+                print("mic-selftest: failed · \(error.localizedDescription)")
+            }
+            await audio.stop()
+            fflush(stdout)
+            exit(0)
+        }
     }
     func migrateLegacyPreferences() {
         let defaults = UserDefaults.standard
@@ -324,10 +630,18 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         panel.level = model.onTop ? .floating : .normal
         let appearance: NSAppearance? = model.appearance == "light" ? NSAppearance(named:.aqua) : model.appearance == "dark" ? NSAppearance(named:.darkAqua) : nil
         panel.appearance = appearance; settings?.appearance = appearance
-        panel.hasShadow = model.opacity > 0
+        // A shadow outlines the window's alpha shape; on a mostly see-through window that
+        // outline is all that shows, as a dark rim. Only solid-looking windows get one.
+        let wantsShadow = model.opacity >= 0.5
+        if panel.hasShadow != wantsShadow { panel.hasShadow = wantsShadow; panel.invalidateShadow() }
+        applyLayout()
+        updateCaptureHotKeys()
+        for entry in modeItems { entry.item.state = entry.mode == model.appMode ? .on : .off }
         // Narrow windows stack the panes; a frame below the minimum (e.g. saved by the old
         // subtitle strip) is enlarged in place with the top edge fixed.
-        panel.minSize = NSSize(width:Workspace.minWindowWidth,height:model.showAssistantPane ? Workspace.minHeightWithAnswer : Workspace.minHeightTranscriptOnly)
+        panel.minSize = model.quizMode
+            ? NSSize(width:Workspace.quizMinWidth,height:Workspace.quizMinHeight)
+            : NSSize(width:Workspace.minWindowWidth,height:model.assistantVisible ? Workspace.minHeightWithAnswer : Workspace.minHeightTranscriptOnly)
         var frame = panel.frame
         if frame.width < panel.minSize.width || frame.height < panel.minSize.height {
             let top = frame.maxY
@@ -342,11 +656,37 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let sharing: NSWindow.SharingType = model.hideFromCapture ? .none : .readOnly
         panel.sharingType = sharing
         settings?.sharingType = sharing
+        ImagePreview.hideFromCapture = model.hideFromCapture
+        CaptureShield.enabled = model.hideFromCapture
+        menuBarAnswer?.apply(hideFromCapture:model.hideFromCapture)
     }
     @objc func togglePanel() { if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() } }
+    func toggleZoom() {
+        guard let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let target = visible.insetBy(dx: 24, dy: 24)
+        if let saved = preZoomFrame,
+           abs(panel.frame.width - target.width) < 12,
+           abs(panel.frame.height - target.height) < 12 {
+            preZoomFrame = nil
+            panel.setFrame(saved, display: true, animate: true)
+        } else {
+            preZoomFrame = panel.frame
+            panel.setFrame(target, display: true, animate: true)
+        }
+    }
     @objc func toggleRecording() { model.toggle() }
-    @objc func generateAnswer() { panel.orderFrontRegardless(); model.showAssistantPane = true; model.assistant.generate() }
+    @objc func generateAnswer() {
+        panel.orderFrontRegardless()
+        if model.quizMode { if model.assistant.question != nil { model.assistant.regenerate() }; return }
+        guard model.meetingMode else { model.status = "AI 回答只在会议模式和极简问答模式下可用，可在工具栏切换"; return }
+        model.showAssistantPane = true; model.assistant.generate()
+    }
     @objc func toggleThrough() { model.clickThrough.toggle() }
+    @objc func pickCaptureRegion() { model.quickCapture.pickRegion() }
+    @objc func selectModeFromMenu(_ sender:NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        model.selectAppMode(mode)
+    }
     @objc func openTranscripts() { model.openTranscripts() }
     @objc func showAbout() {
         NSApp.orderFrontStandardAboutPanel(options:[
@@ -356,13 +696,111 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         NSApp.activate(ignoringOtherApps:true)
     }
     @objc func openSettings() {
-        if settings == nil { settings = NSWindow(contentRect:NSRect(x:0,y:0,width:572,height:660),styleMask:[.titled,.closable],backing:.buffered,defer:false);settings!.title = "雪笺设置";settings!.isReleasedWhenClosed = false; settings!.level = NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1); settings!.contentView = NSHostingView(rootView:PreferencesView(model:model));settings!.center(); updatePanel() }
+        if settings == nil { settings = NSWindow(contentRect:NSRect(x:0,y:0,width:660,height:680),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);settings!.contentMinSize = NSSize(width:600,height:520);settings!.title = "雪笺设置";settings!.isReleasedWhenClosed = false; settings!.level = NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1); settings!.contentView = NSHostingView(rootView:PreferencesView(model:model));settings!.center(); updatePanel() }
         settings!.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
     }
-    @objc func quit() { Task { await model.stop(); NSApp.terminate(nil) } }
-    func applicationWillTerminate(_ notification:Notification) { model.shutdown(); if let hotKey { UnregisterEventHotKey(hotKey) }; if let handler { RemoveEventHandler(handler) } }
-    func windowDidMove(_ notification:Notification) { panel.saveFrame(usingName:"XueScribe.Subtitles") }
-    func windowDidResize(_ notification:Notification) { panel.saveFrame(usingName:"XueScribe.Subtitles"); panel.invalidateShadow() }
+    /// Debug aid: renders every settings tab off-screen to PNG (own views only, no screen recording needed).
+    private func renderSettingsSnapshots(to dir:URL) {
+        try? FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        let pages: [(String,AnyView)] = [
+            ("1-general",AnyView(GeneralSettings(model:model))),
+            ("2-caption",AnyView(CaptionSettings(model:model))),
+            ("3-assistant",AnyView(AssistantSettings(assistant:model.assistant))),
+            ("4-knowledge",AnyView(KnowledgeSettings(assistant:model.assistant))),
+            ("5-quiz",AnyView(QuizSettings(capture:model.quickCapture,assistant:model.assistant))),
+        ]
+        var windows: [NSWindow] = []
+        for (name,view) in pages {
+            let window = NSWindow(contentRect:NSRect(x:-4000,y:0,width:660,height:1400),styleMask:[.titled],backing:.buffered,defer:false)
+            window.contentView = NSHostingView(rootView:view.frame(width:660,height:1400))
+            window.orderFrontRegardless(); windows.append(window)
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.5) {
+                guard let content = window.contentView, let rep = content.bitmapImageRepForCachingDisplay(in:content.bounds) else { return }
+                content.cacheDisplay(in:content.bounds,to:rep)
+                try? rep.representation(using:.png,properties:[:])?.write(to:dir.appendingPathComponent(name+".png"))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+2.5) { _ = windows; exit(0) }
+    }
+    @objc func quit() { NSApp.terminate(nil) }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.busy || model.running || model.stopping else { return .terminateNow }
+        Task {
+            await model.stopForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+    func applicationWillTerminate(_ notification:Notification) { model.shutdown(); if let answerHotKey { UnregisterEventHotKey(answerHotKey) }; if let hotKey { UnregisterEventHotKey(hotKey) }; captureHotKeys.forEach { UnregisterEventHotKey($0) }; if let handler { RemoveEventHandler(handler) } }
+    func hotKeyPressed(_ id:UInt32) {
+        let assistant = model.assistant
+        switch id {
+        case 1: togglePanel()
+        case 2:
+            if model.meetingMode { model.showAssistantPane = true }
+            model.quickCapture.sendNow(to:assistant)
+        case 3: model.quickCapture.append(to:assistant)
+        case 4: model.quickCapture.clear(assistant)
+        case 5 where model.meetingMode:
+            if !model.showAssistantPane { model.showAssistantPane = true }
+            assistant.generate()
+        default: break
+        }
+    }
+    /// Carbon hotkeys are system-wide and swallow the keystroke, so ⌥1–⌥3 are only
+    /// taken while they do something (meeting or quiz mode, feature switched on).
+    func updateCaptureHotKeys() {
+        let interactive = !CommandLine.arguments.contains("--headless")
+        let meeting = interactive && model.meetingMode
+        if wantsAnswerHotKey != meeting {
+            wantsAnswerHotKey = meeting
+            if let answerHotKey { UnregisterEventHotKey(answerHotKey); self.answerHotKey = nil }
+            model.answerHotKeyMessage = ""
+            if meeting {
+                let result = RegisterEventHotKey(UInt32(kVK_ANSI_A), UInt32(cmdKey | optionKey),
+                    EventHotKeyID(signature: 0x4C554D41, id: 5), GetApplicationEventTarget(), 0, &answerHotKey)
+                if result != noErr { model.answerHotKeyMessage = "⌥⌘A 已被占用，可用工具栏的「AI 回答」" }
+            }
+        }
+        let wanted = model.captureHotKeysActive && interactive
+        guard wanted != !captureHotKeys.isEmpty else { return }
+        captureHotKeys.forEach { UnregisterEventHotKey($0) }
+        captureHotKeys = []
+        guard wanted else { model.quickCapture.hotKeyMessage = ""; return }
+        var failed: [String] = []
+        for (id,key,name) in [(UInt32(2),kVK_ANSI_1,"⌥1"),(3,kVK_ANSI_2,"⌥2"),(4,kVK_ANSI_3,"⌥3")] {
+            var ref:EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(key),UInt32(optionKey),EventHotKeyID(signature:0x4C554D41,id:id),GetApplicationEventTarget(),0,&ref)
+            if status == noErr, let ref { captureHotKeys.append(ref) } else { failed.append(name) }
+        }
+        model.quickCapture.hotKeyMessage = failed.isEmpty ? "" : "\(failed.joined(separator:"、")) 已被其他应用占用，注册失败"
+    }
+    func windowDidMove(_ notification:Notification) { panel.saveFrame(usingName:frameName) }
+    func windowDidResize(_ notification:Notification) { panel.saveFrame(usingName:frameName); panel.invalidateShadow() }
+    /// Swaps between the full workspace frame and the compact quiz frame. The first quiz
+    /// window opens small at the top-right corner of the current window.
+    private func applyLayout() {
+        let quiz = model.quizMode
+        guard quiz != layoutIsQuiz else { return }
+        panel.saveFrame(usingName:frameName)
+        let previous = panel.frame
+        layoutIsQuiz = quiz
+        preZoomFrame = nil
+        panel.setFrameAutosaveName("")
+        panel.minSize = quiz ? NSSize(width:Workspace.quizMinWidth,height:Workspace.quizMinHeight)
+                             : NSSize(width:Workspace.minWindowWidth,height:Workspace.minHeightWithAnswer)
+        if !panel.setFrameUsingName(frameName) {
+            let size = quiz ? NSSize(width:Workspace.quizDefaultWidth,height:Workspace.quizDefaultHeight) : NSSize(width:980,height:580)
+            var frame = NSRect(x:previous.maxX-size.width,y:previous.maxY-size.height,width:size.width,height:size.height)
+            if !quiz { frame.origin.x = previous.midX-size.width/2 }
+            if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+                frame.origin.x = min(max(frame.origin.x,visible.minX),visible.maxX-frame.width)
+                frame.origin.y = min(max(frame.origin.y,visible.minY),visible.maxY-frame.height)
+            }
+            panel.setFrame(frame,display:true,animate:false)
+        }
+        panel.setFrameAutosaveName(frameName)
+    }
 }
 
 @main
