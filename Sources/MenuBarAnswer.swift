@@ -133,10 +133,11 @@ final class MenuBarAnswerController: NSObject, NSMenuDelegate {
             } else {
                 let reply = assistant.menuBarReply
                 let status = assistant.replies.first(where: { $0.isMeetingStatus })?.text ?? assistant.meetingNotice
-                let answer = reply.map { assistant.menuBarPrefersTranslation && !$0.translation.isEmpty ? $0.translation : $0.text } ?? status
+                let answer = reply.map { Markdown.preview(assistant.menuBarPrefersTranslation && !$0.translation.isEmpty ? $0.translation : $0.text) } ?? status
                 title = MenuBarAnswerLength.statusTitle(answer: answer, pending: assistant.generating,
                     failed: !notice.isEmpty || assistant.replies.contains { !$0.errorMessage.isEmpty }, budget: length.widthBudget)
-                tooltip = notice.isEmpty ? reply?.text ?? status : notice
+                // A whole solution would make a tooltip that covers the screen; the approach is enough.
+                tooltip = notice.isEmpty ? reply.map { Markdown.preview($0.text) } ?? status : notice
             }
         }
         if button.title != title { button.title = title }
@@ -319,6 +320,17 @@ struct MenuBarAnswerView: View {
         }
     }
 
+    private func answerText(_ text: String, size: Double, finished: Bool, dim: Bool = false) -> some View {
+        let parts = AnswerPrompt.parts(of: text)
+        return VStack(alignment: .leading, spacing: size * 0.8) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                if part.isCode { CodeText(code: part.text, language: part.language ?? "", size: size - 1.5, selectable: false) }
+                else { MarkdownText(prose: part.text, size: size, lineSpacing: 2 / size, finished: finished || index < parts.count - 1, selectable: false, dim: dim) }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     @ViewBuilder
     private func replyBlock(_ reply: ModelReply, primary: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -342,13 +354,13 @@ struct MenuBarAnswerView: View {
                 Text(assistant.phase(for: reply)).font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
             if !reply.text.isEmpty {
-                Text(reply.text).font(.system(size: primary ? 13 : 12)).foregroundStyle(primary ? .primary : .secondary)
-                    .lineLimit(primary ? nil : 3).lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                if primary { answerText(reply.text, size: 13, finished: !reply.generating || !reply.translation.isEmpty) }
+                else {
+                    Text(Markdown.preview(reply.text)).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                }
                 if primary && !reply.translation.isEmpty {
-                    Text(reply.translation).font(.system(size: 12)).foregroundStyle(.secondary).lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
+                    answerText(reply.translation, size: 12, finished: !reply.generating, dim: true).padding(.top, 2)
                 }
             }
         }

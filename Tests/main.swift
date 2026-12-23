@@ -1,4 +1,6 @@
-import Foundation
+import AppKit
+import SwaTex
+import SwiftUI
 var checks = 0
 func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
     checks += 1
@@ -280,6 +282,8 @@ expect(mergedGlossary.split(separator:"\n").filter { $0.lowercased().hasPrefix("
 let transcriptTail = AnswerPrompt.recentTranscript(lines:["old line","", "So tell me about","a project you built"],partial:"recently",maxCharacters:50)
 expect(transcriptTail == "So tell me about\na project you built\nrecently","assistant context keeps newest lines oldest-first within budget")
 expect(AnswerPrompt.recentTranscript(lines:[],partial:"").isEmpty,"assistant context empty without transcript")
+let longMeeting = (0..<600).map { "对方：这是会议里的第 \($0) 句话，说的是上线标准。" }
+expect(AnswerPrompt.recentTranscript(lines:longMeeting,partial:"") == longMeeting.joined(separator:"\n"),"a long meeting reaches the assistant from its first line")
 var geminiStream = GeminiClient.StreamState(chat: false), chatStream = GeminiClient.StreamState(chat: true)
 expect((try? geminiStream.consume(#"{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"I built "},{"text":"XueScribe."}]}}]}"#)) == "I built XueScribe.","SSE skips thought parts")
 expect((try? geminiStream.consume(#"{"error":{"code":403,"message":"File x may not exist"}}"#)) == nil,"SSE error throws")
@@ -307,7 +311,7 @@ expect((try? geminiStream.consume("{broken")) == nil,"malformed SSE payload cann
 expect(GeminiError.from(status:429,body:Data(#"[{"error":{"code":429,"message":"Quota exceeded"}}]"#.utf8)).message == "Quota exceeded","error bodies wrapped in an array are read")
 let expiry = GeminiClient.parseTime("2026-10-21T18:38:18.709406029Z")
 expect(expiry == ISO8601DateFormatter().date(from:"2026-10-21T18:38:18Z"),"nanosecond Google timestamps parse")
-expect(AnswerModel.allCases == [.flashLite, .flash35, .flash, .hydrogen, .neon, .deepseek],"model switcher orders models from fastest to highest quality")
+expect(AnswerModel.allCases == [.flashLite, .flash35, .flash, .helium, .neon, .deepseek],"model switcher keeps quiz preference order")
 expect(AnswerModel.deepseek.isPartner && !AnswerModel.deepseek.supportsCache && !AnswerModel.deepseek.isDeepReasoning,"DeepSeek is a cache-less partner model without Gemini fallback")
 expect(AnswerModel.deepseek.supportedThinking == [.minimal, .high] && AnswerModel.deepseek.defaultThinking == .high,"DeepSeek thinking is on/off and defaults to on")
 expect(AnswerModel.deepseek.clampedThinking(.medium) == .high && AnswerModel.deepseek.clampedThinking(.minimal) == .minimal,"DeepSeek maps thinking levels onto on/off")
@@ -327,21 +331,30 @@ try? "# Notes\nPCA = 主成分分析".write(to: tmpDoc, atomically: true, encodi
 expect(DocumentText.content(of: tmpDoc, mime: "text/markdown") == .text("# Notes\nPCA = 主成分分析"),"text documents are read as text")
 expect(DocumentText.content(of: tmpDoc, mime: "audio/mpeg") == .unsupported,"audio is skipped for text-only models")
 try? FileManager.default.removeItem(at: tmpDoc)
-expect(AnswerModel.normalized([.hydrogen, .flashLite, .flashLite]) == [.flashLite, .hydrogen],"normalized selection deduplicates and orders fastest-first")
+expect(AnswerModel.normalized([.helium, .flashLite, .flashLite]) == [.flashLite, .helium],"normalized selection deduplicates and orders fastest-first")
 expect(AnswerModel.normalized([], fallback: [.flash]) == [.flash],"empty selection uses fallback")
-expect(GeminiClient.modelPath("demo-project",.hydrogen) == "projects/demo-project/locations/global/publishers/google/models/gemini-4-hydrogen","Vertex model path uses the global endpoint")
 expect(GeminiClient.modelPath("demo-project",.flash) == "projects/demo-project/locations/global/publishers/google/models/gemini-3.8-flash","Vertex model path supports 3.8 Flash")
 expect(GeminiClient.modelPath("demo-project",.flashLite) == "projects/demo-project/locations/global/publishers/google/models/gemini-3.5-flash-lite","Vertex model path supports 3.5 Flash-Lite")
-expect(!AnswerModel.hydrogen.supportsCache && AnswerModel.flashLite.supportsCache && AnswerModel.flash35.supportsCache && AnswerModel.flash.supportsCache,"Flash models support caching while Hydrogen does not")
+expect(AnswerModel.flashLite.supportsCache && AnswerModel.flash35.supportsCache && AnswerModel.flash.supportsCache,"Flash models support caching")
+expect(GeminiClient.modelPath("demo-project", .helium) == "projects/demo-project/locations/global/publishers/google/models/gemini-helium", "Helium uses its unversioned Vertex ID")
+expect(!AnswerModel.helium.supportsCache && AnswerModel.helium.isDeepReasoning && !AnswerModel.helium.isPartner, "Helium uses Gemini requests without explicit caches and supports Flash fallback")
+expect(AnswerModel.helium.supportedThinking == [.minimal, .low, .medium, .high, .xhigh] && AnswerModel.helium.defaultThinking == .minimal, "Helium exposes all five thinking levels with a real-time default")
+expect(AnswerModel.allCases.filter { $0 != .helium }.allSatisfy { $0.clampedThinking(.xhigh) == .high }, "the new thinking level does not change legacy model requests")
 expect(AnswerModel.neon.rawValue == "gemini-4-neon" && !AnswerModel.neon.supportsCache && AnswerModel.neon.isDeepReasoning,"Neon is a cache-less reasoning model")
 expect(AnswerModel.flashLite.clampedThinking(.minimal) == .minimal && AnswerModel.flash35.clampedThinking(.minimal) == .minimal,"3.5 models accept minimal thinking")
-expect(AnswerModel.flash.clampedThinking(.minimal) == .low && AnswerModel.hydrogen.clampedThinking(.minimal) == .low && AnswerModel.neon.clampedThinking(.minimal) == .low,"models without minimal thinking fall back to low")
+expect(AnswerModel.flash.clampedThinking(.minimal) == .low && AnswerModel.neon.clampedThinking(.minimal) == .low,"models without minimal thinking fall back to low")
 expect(AnswerModel.neon.clampedThinking(.high) == .high && AnswerModel.flash.clampedThinking(.medium) == .medium,"supported thinking levels pass through")
 do {
     let suite = UserDefaults(suiteName: "xuescribe.tests.thinking")!
     suite.removePersistentDomain(forName: "xuescribe.tests.thinking")
-    suite.set(["gemini-4-neon": "high", "gemini-bogus": "low", "gemini-3.8-flash": "nope"], forKey: "thinkingLevels")
-    expect(AnswerAssistant.loadThinkingLevels(from: suite) == [.neon: .high],"saved thinking levels ignore unknown models and levels")
+    suite.set(["gemini-helium", "gemini-4-hydrogen"], forKey: "selectedAnswerModels")
+    expect(AnswerAssistant.loadSelectedModels(from:suite) == [.helium], "retired and current model entries merge without duplicate requests")
+    suite.set(["gemini-4-hydrogen", "gemini-3.8-flash"], forKey: "selectedAnswerModels")
+    expect(AnswerAssistant.loadSelectedModels(from:suite) == [.flash, .helium], "retired model selection migrates while retaining Flash")
+    suite.set(["gemini-4-hydrogen": "medium"], forKey: "thinkingLevels")
+    expect(AnswerAssistant.loadThinkingLevels(from:suite).isEmpty, "retired model settings do not override the Helium default")
+    suite.set(["gemini-helium": "xhigh", "gemini-4-neon": "high", "gemini-bogus": "low", "gemini-3.8-flash": "nope"], forKey: "thinkingLevels")
+    expect(AnswerAssistant.loadThinkingLevels(from: suite) == [.helium: .xhigh, .neon: .high],"saved thinking levels ignore unknown models and levels")
     suite.removePersistentDomain(forName: "xuescribe.tests.thinking")
 }
 expect(MenuBarAnswerLength.snippet("I'd   start with\nthe cache.", budget: 44) == "I'd start with the cache.","menu bar snippet flattens whitespace and keeps short answers whole")
@@ -372,22 +385,22 @@ expect(QuizResults([waitingFlash]).menuTitle(budget: 24) == "…" && QuizResults
 expect(QuizResults([liteC]).menuTitle(budget: 24) == "C" && quizSplit.menuTitle(budget: 0).isEmpty, "single-model and icon-only modes stay compact")
 expect(quizSplit.menuTitle(budget: 24, notice: true) == "B · C !", "an unrelated composer error preserves answer attribution")
 let fallback = ModelReply(model: .neon, text: "D", answeredBy: .flash, fellBack: true)
-let substitution = QuizResults([fallback, ModelReply(model: .hydrogen, text: "B")])
+let substitution = QuizResults([fallback, ModelReply(model: .helium, text: "B")])
 expect(substitution.menuTitle(budget: 44) == "D′ · B" && substitution.lines.map(\.value) == ["D′", "B"], "substitution marks the requested position without moving it or naming a model")
-expect(substitution.preferredReply?.model == .hydrogen, "copy still prefers the actual higher-priority model")
+expect(substitution.preferredReply?.model == .helium, "copy still prefers the actual higher-priority model")
 expect(QuizResults([fallback]).menuTitle(budget: 24) == "D′" && substitution.replies.first?.effectiveTitle == "Gemini 3.8 Flash（Neon 繁忙）", "single fallback stays discreet while the expanded detail identifies both models")
 let waitingFallback = ModelReply(model: .neon, generating: true, answeredBy: .flash, fellBack: true)
 expect(QuizResults([waitingFallback, waitingFlash]).menuTitle(budget: 24) == "…", "all waiting shows one mark even during substitution")
 expect(QuizResults([waitingFallback, liteC]).menuTitle(budget: 24) == "… · C", "a fallback waiting for its first token preserves its position")
 expect(QuizResults([fallback, ModelReply(model: .flashLite, text: "D")]).menuTitle(budget: 24) == "D", "agreement from distinct actual models collapses after a fallback")
-expect(QuizResults([fallback, ModelReply(model: .hydrogen, text: "D", answeredBy: .flash, fellBack: true)]).menuTitle(budget: 24) == "D′", "two identical fallback replies from the same actual model retain one substitution mark")
+expect(QuizResults([fallback, ModelReply(model: .helium, text: "D", answeredBy: .flash, fellBack: true)]).menuTitle(budget: 24) == "D′", "two identical fallback replies from the same actual model retain one substitution mark")
 let six = QuizResults(zip(AnswerModel.allCases, ["A", "B", "C", "D", "E", "F"]).map { ModelReply(model: $0, text: $1) })
 expect(six.menuTitle(budget: 24) == "F · E · D · C · B · A", "six disagreeing models fit a short menu bar as bare letters")
 expect(six.menuTitle(budget: 11) == "F·E·D·C·B·A", "a narrow preview removes only spaces when all answers fit")
 let longQuiz = QuizResults([ModelReply(model: .flash, text: "这是一段非常长的关键词回答需要截断"), liteC])
 expect(MenuBarAnswerLength.width(of: longQuiz.menuTitle(budget: 24)) <= 24 && longQuiz.menuTitle(budget: 24).hasSuffix("· C"), "a long answer cannot hide another model's letter")
 let lengthy = QuizResults(AnswerModel.allCases.map { ModelReply(model: $0, text: "1. \($0.shortTitle)\n2. 较长的第二个答案") })
-expect(lengthy.menuTitle(budget: 24).split(separator: "·").count == 6 && lengthy.lines.allSatisfy { $0.answer.contains("\n2. ") }, "all six positions survive truncation and the floating view keeps the full multi-question answers")
+expect(lengthy.menuTitle(budget: 24).split(separator: "·").count == AnswerModel.allCases.count && lengthy.lines.allSatisfy { $0.answer.contains("\n2. ") }, "all model positions survive truncation and the floating view keeps the full multi-question answers")
 for width in [1, 8, 24, 44, 72] {
     expect(MenuBarAnswerLength.width(of: lengthy.menuTitle(budget: width, notice: true)) <= width, "quiz preview respects the entire menu budget at \(width) units")
 }
@@ -415,6 +428,35 @@ knowledge.expiresAt = Date().addingTimeInterval(10*60)
 expect(knowledge.needsUpload(),"nearly expired reference is refreshed")
 expect(AnswerPrompt.system(base:"BASE",custom:"  ") == "BASE","blank custom prompt adds nothing")
 expect(AnswerPrompt.system(base:"",custom:"Be brief").hasPrefix(AnswerPrompt.defaultSystem) && AnswerPrompt.system(base:"",custom:"Be brief").hasSuffix("Be brief"),"empty base falls back to default; custom appended last")
+do {
+    let domain = UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let existing: [PromptField: String] = [.base:"answerBasePrompt", .custom:"answerCustomPrompt",
+        .short:"answerShortRule", .detailed:"answerDetailedRule", .quiz:"quizSystemPrompt"]
+    for key in existing.values { defaults.set("saved " + key, forKey: key) }
+    let before = PromptSettings(defaults: defaults)
+    expect(existing.allSatisfy { before[$0.key] == "saved " + $0.value }, "all five previous prompt fields load in place")
+    var prompts = before
+    for field in PromptField.allCases { prompts[field] = "edited " + field.rawValue }
+    prompts[.english] = ""
+    prompts[.base] = "   "
+    prompts.save(changesFrom: before, to: defaults)
+    expect(PromptSettings(defaults: defaults) == prompts, "every prompt edit survives reloading including disabled optional rules")
+    expect(prompts.system == AnswerPrompt.defaultSystem + "\n\n" + prompts[.custom], "blank base uses default and adds only the user's preference")
+    expect(AnswerPrompt.meetingTail("brief", transcript:"对方：Why?", manual:nil, prompts:prompts) == "brief\n" + prompts[.liveAnswer], "optional cue stays disabled")
+    expect(AnswerPrompt.meetingTail("brief", transcript:"对方：Why?", manual:"image", prompts:prompts) == "brief\nedited coding", "manual prompt adds only the coding rule to its length")
+    prompts[.coding] = ""
+    expect(AnswerPrompt.meetingTail("brief", transcript:"对方：Write some code", manual:"image", prompts:prompts) == "brief", "an emptied coding rule is switched off")
+    prompts[.coding] = "edited coding"
+    expect(prompts.translation("AI rocks", glossary:glossaryMatcher) == "edited glossaryIntro\nAI edited glossaryVerb 人工智能\nedited translate\n\nAI rocks", "translation uses the configured glossary and preserves source")
+    expect(prompts.translation("No terms", glossary:glossaryMatcher) == "edited translate\n\nNo terms", "no empty glossary section")
+    let docs = DocumentText.parts(for:[("a",.text("xyz")),("b",.text("q")),("c",.unsupported)],budget:2,prompts:prompts)
+    let text = docs.compactMap { $0["text"] as? String }.joined()
+    expect(["edited referencea", "xy\nedited truncated", "edited overBudget", "edited unsupported"].allSatisfy(text.contains), "all library labels are configurable")
+    PromptSettings().save(changesFrom: prompts, to: defaults)
+    expect(PromptField.allCases.allSatisfy { defaults.object(forKey:$0.key) == nil }, "reset removes overrides so future default improvements apply")
+}
 let bilingual = AnswerPrompt.splitTranslation("I built XueScribe in Swift.\n【中文翻译】\n我用 Swift 开发了雪笺。")
 expect(bilingual.answer == "I built XueScribe in Swift." && bilingual.translation == "我用 Swift 开发了雪笺。","Gemini reply splits into answer and translation")
 expect(AnswerPrompt.splitTranslation("I built XueScribe.\n【中文").answer == "I built XueScribe.","partly streamed marker stays hidden")
@@ -441,22 +483,202 @@ expect(meeting.entries.map(\.speaker) == [.remote, .local] && meeting.entries[0]
 let labeled = AnswerPrompt.recentTranscript(lines:meeting.entries.map { e in e.speaker.map { "\($0.label)：\(e.english)" } ?? e.english }, partial:"对方：and why")
 expect(labeled == "对方：What did you build there?\n我：I built a caption app.\n对方：and why","AI context carries speaker labels")
 expect(AnswerPrompt.defaultSystem.contains("「对方：」") && AnswerPrompt.defaultSystem.contains("「我：」"),"prompt explains speaker labels")
-expect(AnswerPrompt.defaultSystem.contains("用对方提问所用的语言回答") && !AnswerPrompt.defaultSystem.contains("一律用英文回答") && AnswerPrompt.defaultSystem.contains("手动输入的问题或图片"),"prompt answers in the asker's language and keeps manual question priority")
-expect(AnswerPrompt.defaultSystem.contains("没有证据"), "meeting defaults protect evidence")
+expect(AnswerPrompt.defaultSystem.contains("对方用什么语言问就用什么语言答") && !AnswerPrompt.defaultSystem.contains("一律用英文回答") && AnswerPrompt.defaultSystem.contains("优先回答我手动输入的问题或发的图片"),"prompt answers in the asker's language and keeps manual question priority")
+expect(AnswerPrompt.defaultSystem.contains("严禁编造事实：涉及个人经历、项目细节、实验记录、数据或承诺时，只以对话和参考资料为准") &&
+       AnswerPrompt.defaultSystem.contains("资料没提不代表我没做过"), "keep claims about actual work grounded")
+expect(AnswerPrompt.defaultSystem.contains("结合专业知识给出判断和依据") &&
+       AnswerPrompt.defaultSystem.contains("推断和实测结果要用自然的口吻区分开") &&
+       !AnswerPrompt.defaultSystem.contains("只说无法确认"), "allow reasoned explanations without claiming experimental evidence")
+expect(AnswerPrompt.defaultSystem.contains("当作听的人第一次接触") && AnswerPrompt.defaultSystem.contains("别说成我们已经做过"),
+       "explain concepts plainly and keep usual practice apart from finished work")
+let bareScreenshot = PromptField.imagesOnly.definition.text
+expect(bareScreenshot.contains("用对方的语言代拟发言") && bareScreenshot.contains("用简体中文解释图片"),"a bare screenshot answers the other side, or is explained when nobody asked")
 for (rule, sentences, chinese, english) in [(AnswerPrompt.defaultShortRule, "2–3 句", "60–90 字", "35–55 词"),
                                           (AnswerPrompt.defaultDetailedRule, "4–6 句", "130–200 字", "80–120 词")] {
     let tail = AnswerPrompt.meetingTail(rule, transcript: "对方：Why did it work?", manual: nil)
     expect([sentences, chinese, english].allSatisfy { tail.contains($0) }, "meeting request carries the mode's length targets")
-    expect(tail.contains("首句独立成行") && tail.contains("18 字") && tail.contains("10 词"), "both modes keep the opening scannable")
+    let request = AnswerPrompt.defaultSystem + tail
+    expect(["第一行单独给核心结论", "18 字", "10 词"].allSatisfy { request.components(separatedBy: $0).count == 2 },
+           "both modes include the shared opening rule exactly once")
 }
 let englishCue = AnswerPrompt.meetingTail("Short", transcript: "对方：你说什么？\n对方：Why now?\n我：Well...", manual: nil)
-expect(englishCue.contains("answer in ENGLISH") && englishCue.contains(AnswerPrompt.translationMarker), "English live questions get an explicit bilingual format")
+expect(englishCue.contains("answer in ENGLISH") && (AnswerPrompt.defaultSystem + englishCue).components(separatedBy: AnswerPrompt.translationMarker).count == 2, "English live questions get an explicit bilingual format")
 expect(AnswerPrompt.meetingTail("Short", transcript: "对方（识别中）：这个 latency 包括网络吗", manual:nil).contains("只用简体中文"), "Chinese with a technical term stays Chinese")
 expect(!AnswerPrompt.meetingTail("Short", transcript: "对方：Why now?", manual:"用中文解释").contains("answer in ENGLISH"), "manual prompt wins over transcript")
 expect(AnswerPrompt.isUnfinished("对方：What happens if we remove the…") && AnswerPrompt.isUnfinished("对方（识别中）：如果去掉"), "incomplete objects do not produce a guess")
 expect(!AnswerPrompt.isUnfinished("对方（识别中）：Why did you freeze the encoder") && !AnswerPrompt.isUnfinished("我：What happens if we remove the…"), "usable live questions and local fragments pass through")
+for early in [
+    "对方（识别中）：Why did you choose Redis instead of",
+    "对方（识别中）：What is the time complexity of binary search and how did you",
+    "对方：Can you explain the cache eviction policy and the…",
+    "对方（识别中）：How would you test option A",
+    "对方（识别中）：为什么要用缓存，如果我们把",
+    "对方：这个项目最大的风险是什么？\n对方（识别中）：我想问一下",
+    "我：We use a local cache.\n对方（识别中）：What happens if we remove the…"
+] {
+    expect(!AnswerPrompt.isUnfinished(early), "never discard a question because of its last words: \(early)")
+    let tail = AnswerPrompt.meetingTail("Short", transcript: early, manual: nil)
+    expect(tail.contains(AnswerPrompt.liveAnswerRule) && !tail.contains("incomplete one") && !tail.contains("未说完时"), "early answers get the same intent rule in either language")
+}
+expect(!AnswerPrompt.defaultSystem.contains(AnswerPrompt.unfinished) && AnswerPrompt.defaultSystem.contains(AnswerPrompt.idle), "reserve the idle status for no pending request")
+expect(!AnswerPrompt.meetingTail("Detailed", transcript:"对方：What if we", manual:"").contains(AnswerPrompt.liveAnswerRule), "image-only tasks do not inherit the transcript cue")
 expect(AnswerPrompt.meetingTail("Short", transcript:"对方：Why now?\n我：Because...\n对方：这个指标是多少", manual:nil).contains("只用简体中文"), "unpunctuated new question overrides old language")
 expect(AnswerPrompt.meetingTail("Short", transcript:"对方：How long did it take?\n对方：嗯", manual:nil).contains("answer in ENGLISH"), "filler does not switch language")
+// Coding problems get an approach and code, in meeting mode only.
+let codingRule = PromptField.coding.definition.text
+expect(["核心思路", "完整代码（不受字数限制）", "``` 代码块", "没指定默认用 Python 3", "时间复杂度和空间复杂度"].allSatisfy(codingRule.contains), "coding rule asks for an approach, runnable code and complexity")
+expect(!AnswerPrompt.quizSystem.contains("代码") && !AnswerPrompt.defaultSystem.contains("算法题"), "quiz and the shared meeting prompt do not carry the coding rule")
+for manual in ["", "给定一个整数数组 nums 和目标值 target，返回两数之和的下标"] {
+    expect(AnswerPrompt.meetingTail("Detailed", transcript: "对方：Why now?", manual: manual) == "Detailed\n" + codingRule, "a screenshot or typed question may be a coding problem")
+}
+for posed in ["对方：Can you write a function that returns the indices of the two numbers?",
+              "对方：Let me give you an algorithm question.\n对方：You have some courses, and pairs a, b.\n对方（识别中）：How would you order them",
+              "对方：那来做一道题，给你一个数组，每个元素是柱子的高度，问能接多少水？", "对方：写SQL查一下每个部门工资最高的人"] {
+    let tail = AnswerPrompt.meetingTail("Short", transcript: posed, manual: nil)
+    expect(tail.contains(codingRule) && tail.hasSuffix(AnswerPrompt.liveAnswerRule), "a problem posed aloud gets the coding rule: \(posed)")
+}
+for ordinary in ["对方：Why did you freeze the encoder?", "对方：这个指标是怎么算出来的？", "我：I wrote the code last week.\n对方：How long did it take?"] {
+    expect(!AnswerPrompt.meetingTail("Short", transcript: ordinary, manual: nil).contains(codingRule), "ordinary questions go out unchanged: \(ordinary)")
+}
+let solution = "用哈希表一次遍历。\n边走边查差值。\n\n```python\ndef two_sum(nums, target):\n    seen = {}\n\n    return []\n```\n时间复杂度 O(n)。"
+expect(AnswerPrompt.parts(of: solution) == [AnswerPart(text: "用哈希表一次遍历。\n边走边查差值。", language: nil),
+                                            AnswerPart(text: "def two_sum(nums, target):\n    seen = {}\n\n    return []", language: "python"),
+                                            AnswerPart(text: "时间复杂度 O(n)。", language: nil)], "code is split from prose with its indentation and blank lines intact")
+var streamed = "", widest = 0
+for character in solution {
+    streamed.append(character)
+    let parts = AnswerPrompt.parts(of: streamed)
+    expect(!parts.contains { $0.text.contains("`") } && parts.count >= widest, "no part of a fence shows and no block disappears while streaming: \(streamed.suffix(12))")
+    widest = parts.count
+}
+expect(AnswerPrompt.parts(of: "```\nx = 1") == [AnswerPart(text: "x = 1", language: "")], "an unfinished block without a language is already code")
+expect(AnswerPrompt.parts(of: "```sql\nSELECT 1\n``` 复杂度 O(1)").last == AnswerPart(text: "复杂度 O(1)", language: nil), "words after a closing fence are kept")
+for plain in ["F1 is `0.91`, not 0.9.", "暂无待答问题", "第一句。\n\n第二句。", "写成 ```O(n)``` 也行"] {
+    expect(AnswerPrompt.parts(of: plain) == [AnswerPart(text: plain, language: nil)], "answers without a code block stay as they were: \(plain)")
+}
+expect(AnswerPrompt.parts(of: "").isEmpty && AnswerPrompt.parts(of: "\n ").isEmpty, "nothing to show before the first word")
+expect(AnswerPrompt.parts(of: "1. 这样写：\n   ```python\n   def f():\n       return 1\n   ```\n2. 再测一遍") ==
+       [AnswerPart(text: "1. 这样写：", language: nil), AnswerPart(text: "def f():\n    return 1", language: "python"), AnswerPart(text: "2. 再测一遍", language: nil)],
+       "code inside a list copies without the list's indentation, so Python still runs")
+
+// Models write Markdown whether asked to or not: its symbols become formatting, every other character stays.
+func formatted(_ text: String) -> String {
+    Markdown.runs(text).map {
+        let mark = $0.italic ? "/" : $0.struck ? "~" : ""
+        return ($0.bold ? "[" : mark) + ($0.code ? "‹\($0.text)›" : $0.text) + ($0.bold ? "]" : mark) + ($0.link.map { "<\($0)>" } ?? "")
+    }.joined()
+}
+for (written, shown) in [
+    ("务必**先查再存**，避免重复（如 `[3, 3]`）", "务必[先查再存]，避免重复（如 ‹[3, 3]›）"),
+    ("**错误原因：**循环条件漏掉了等于号", "[错误原因：]循环条件漏掉了等于号"),
+    ("用 HashMap**存**数值", "用 HashMap[存]数值"),
+    ("**BFS**(Breadth-First Search) 和 **DFS**", "[BFS](Breadth-First Search) 和 [DFS]"),
+    ("The **key idea** is a hash map.", "The [key idea] is a hash map."),
+    ("**用 `a**b` 算**，再取模", "[用 ][‹a**b›][ 算]，再取模"),
+    ("**时间 $O(n^2)$**，空间 \\(O(1)\\)", "[时间 ][O(n²)]，空间 O(1)"),
+    ("暴力是 2**n，**会超时**", "暴力是 2**n，[会超时]"),
+    ("**复杂度 2**n 太慢**，要剪枝", "[复杂度 2**n 太慢]，要剪枝"),
+    ("看 *Attention Is All You Need* 这篇", "看 /Attention Is All You Need/ 这篇"),
+    ("价格\\$5，变量 max\\_len", "价格$5，变量 max_len"),
+    ("见[官方文档](https://example.com/a)，~~旧写法~~不用了", "见官方文档<https://example.com/a>，~旧写法~不用了"),
+] { expect(formatted(written) == shown, "Markdown becomes formatting: \(written) → \(formatted(written))") }
+for literal in ["复杂度是 2**n 和 3**n", "(a+b)**2 + (c+d)**2", "(n-1)*(k+1)*(m+1)", "时间 O(n*m*k)，空间 O(n)", "在 __init__ 里建表，变量叫 left_max_len",
+                "def f(*args, **kwargs)", "指针 *p 和 *q", "5 * 3 * 2 = 30", "成本从 $5 降到 $3", "$5、$6 或者 $7", "预算 $3M，实际 $2.5M", "$HOME/$USER 目录",
+                "C:\\new\\test", "x < y && y > z", "|S| + |T|", "取 arr[i](j)", "大约 ~5 分钟，~10 个"] {
+    expect(Markdown.runs(literal) == [.init(text: literal)], "code, sums and prices are not markup: \(literal) → \(formatted(literal))")
+}
+for (tex, typed) in [
+    ("O(n^2)", "O(n²)"), ("O(n\\log n)", "O(n log n)"), ("O(\\log\\log n)", "O(log log n)"), ("O(\\min(n, \\Sigma))", "O(min(n, Σ))"), ("O(\\frac{N}{k})", "O(N/k)"),
+    ("\\frac{a + b}{2}", "(a + b)/2"), ("\\frac{QK^T}{\\sqrt{d_k}}", "QKᵀ/√dₖ"), ("2^{n-1}", "2ⁿ⁻¹"), ("2^{\\log n}", "2^(log n)"), ("\\log_2 n", "log₂ n"), ("2^10", "2^10"),
+    ("C \\le 128", "C ≤ 128"), ("b \\to a", "b → a"), ("O(\\text{max\\_len})", "O(max_len)"), ("max_len", "max_len"), ("d_{model}", "d_model"), ("\\hat{y}", "hat(y)"),
+    ("\\{x \\mid x > 0\\}", "{x | x > 0}"), ("\\theta_{t+1} = \\theta_t - \\eta \\nabla L(\\theta_t)", "θₜ₊₁ = θₜ - η ∇L(θₜ)"),
+    ("\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}", "[a b; c d]"), ("f = \\begin{cases} x, & x > 0 \\\\ 0, & x \\le 0 \\end{cases}", "f = {x, x > 0; 0, x ≤ 0"),
+] { expect(Markdown.formula(tex) == typed, "formula as one would type it: \(tex) → \(Markdown.formula(tex))") }
+let notes = "## 解法\n先查表。\n再更新。\n\n- **哈希表**：存下标\n  接着上一行\n  - 命中就返回\n- 链表\n1. 先查\n\n| 方案 | 时间 |\n|---|---|\n| 暴力 | $O(n^2)$ |\n\n> 可以直接说\n> 这两句\n---\n结束"
+expect(Markdown.blocks(notes) == [
+    .heading(2, "解法"), .text("先查表。\n再更新。"), .item(marker: "•", depth: 0, text: "**哈希表**：存下标\n接着上一行"), .item(marker: "•", depth: 1, text: "命中就返回"),
+    .item(marker: "•", depth: 0, text: "链表"), .item(marker: "1.", depth: 0, text: "先查"), .table([["方案", "时间"], ["暴力", "$O(n^2)$"]]), .quote([.text("可以直接说\n这两句")]), .rule, .text("结束"),
+], "headings, lists, tables, quotes and rules are told apart")
+for literal in ["第一句。\n\n第二句。", "3.5 倍的提升", "#1 的方案最稳", "-5 到 10 之间", "> 3 就报警", "a | b | c", "|S| + |T| 是总长\n|S| 更小", "2024. 那一年", "**先说结论**\n再说原因"] {
+    expect(Markdown.blocks(literal) == [.text(literal)], "ordinary lines stay one selectable text: \(literal)")
+}
+for (written, blocks) in [
+    ("核心公式：\n$$\n\\frac{a}{b}\n$$\n其中 a 是分子。", [.text("核心公式："), .formula("\\frac{a}{b}", depth: 0), .text("其中 a 是分子。")]),
+    ("定义为 \\[x = 1\\]。", [.text("定义为"), .formula("x = 1", depth: 0)]),
+    ("1. 定义：\n   $$x = 1$$\n   其中 x 是输入\n2. 求导", [.item(marker: "1.", depth: 0, text: "定义："), .formula("x = 1", depth: 1), .item(marker: "", depth: 0, text: "其中 x 是输入"), .item(marker: "2.", depth: 0, text: "求导")]),
+    ("- $$a$$\n2. $$b$$\n\n> 引用：\n> $$c$$\n> 再说", [.item(marker: "•", depth: 0, text: "$$a$$"), .item(marker: "2.", depth: 0, text: "$$b$$"), .quote([.text("引用："), .formula("c", depth: 0), .text("再说")])]),
+    ("损失 $$L = 1$$，越小越好。", [.text("损失 $$L = 1$$，越小越好。")]), ("写成 `$$x$$` 就行", [.text("写成 `$$x$$` 就行")]),
+    ("| 概率 | 写法 |\n|:--|--:|\n| $P(A|B)$ | `a|b` 或 x\\|y |\n| $$L$$ | |", [.table([["概率", "写法"], ["$P(A|B)$", "`a|b` 或 x|y"], ["$$L$$", ""]])]),
+    ("> 步骤：\n> - 先查\n\n- [x] 写完\n- [ ] 没测", [.quote([.text("步骤："), .item(marker: "•", depth: 0, text: "先查")]), .item(marker: "☑", depth: 0, text: "写完"), .item(marker: "☐", depth: 0, text: "没测")]),
+] as [(String, [Markdown.Block])] { expect(Markdown.blocks(written) == blocks, "formulas, tables and nesting: \(written) → \(Markdown.blocks(written))") }
+
+// While an answer arrives, markup that is only half there is completed or held back: whatever shows up stays.
+for (arriving, shown) in [
+    ("用**哈希", "用**哈希**"), ("用 `dict", "用 `dict`"), ("先看 $E = m", "先看"), ("- **$x", ""), ("结论。\n##", "结论。\n"), ("对比：\n| 方案 | 时", "对比：\n"),
+    ("对比：\n| 方案 | 时间 |\n|", "对比：\n"), ("公式：\n$$\\frac{a}", "公式：\n"), ("即 $$x$$", "即"), ("即 $$x$$ 时", "即 $$x$$ 时"), ("见 [文档](https://exa", "见"), ("成本 $5 起", "成本 $5 起"), ("2**n 太慢", "2**n 太慢"),
+] { expect(Markdown.settled(arriving) == shown, "half-written markup: \(arriving) → \(Markdown.settled(arriving))") }
+func laidOut(_ blocks: [Markdown.Block]) -> String {
+    blocks.map { block in
+        switch block {
+        case .text(let text), .heading(_, let text): return Markdown.plain(text)
+        case .item(let marker, _, let text): return marker + " " + Markdown.plain(text)
+        case .formula(let tex, _): return tex
+        case .quote(let inner): return laidOut(inner)
+        case .table(let rows): return rows.map { $0.map(Markdown.plain).joined(separator: "\t") }.joined(separator: "\n")
+        case .rule: return "—"
+        }
+    }.joined(separator: "\n")
+}
+let arriving = notes + "\n\n1. **定义**：误差 $e = y - \\hat{y}$，费用 $5 起\n   $$\n   L = \\frac{1}{n} \\sum e^2\n   $$\n   其中 `n` 是样本数\n> 引用里 ~~旧版~~ 和 *注意*\n\n写成 $$F = \\frac{2PR}{P + R}$$ 来平衡两者。结论是 $$F \\le 1$$。\n\n| 损失 | 公式 |\n|---|---|\n| **MSE** | $$e^2$$ |\n最后一句。"
+let arrived = laidOut(Markdown.blocks(arriving))
+for length in 0...arriving.count {
+    let sofar = laidOut(Markdown.blocks(Markdown.settled(String(arriving.prefix(length))))).trimmingCharacters(in: .whitespacesAndNewlines)
+    expect(arrived.hasPrefix(sofar), "no symbol shows up just to turn into something else: \(sofar.suffix(20))")
+}
+for length in 0...notes.count {
+    let sofar = String(notes.prefix(length)), kept = Markdown.preview(sofar).filter { $0.isLetter }
+    expect(sofar.filter { $0.isLetter }.hasSuffix(kept), "a half-written answer only shows words it has: \(sofar.suffix(12))")
+}
+expect(Markdown.preview("**核心思路**\n用**哈希表**，`O(1)` 查找。\n\n```python\nx = 1\n```\n复杂度") == "用哈希表，O(1) 查找。", "the menu bar opens with the answer, not its title, symbols or code")
+expect(Markdown.preview("### 核心思路\n\n- 用**哈希表**") == "• 用哈希表" && Markdown.preview("### 核心思路") == "核心思路" && Markdown.preview("") == "", "a title shows only until the answer follows")
+
+// What the window draws: a first sentence that stands out, typeset formulas, real tables, and plain text when copied.
+let drawnText = MarkdownText(prose: "用**哈希表**，查找是 $O(1)$。先查 `dict` 再存。\n- 要点\n\n| 方案 | 时间 |\n|---|---|\n| 暴力 | $O(n^2)$ |", size: 14, lead: true)
+let drawn = drawnText.styled(), pane = AnswerTextView.make()
+func font(_ words: String) -> NSFont? { drawn.attribute(.font, at: (drawn.string as NSString).range(of: words).location, effectiveRange: nil) as? NSFont }
+expect(font("查找是") == .systemFont(ofSize: 14, weight: .semibold) && font("先查") == .systemFont(ofSize: 14) && font("dict")?.isFixedPitch == true, "the first sentence stands out, code keeps a monospaced face")
+expect(drawn.copied == "用哈希表，查找是 $O(1)$。先查 dict 再存。\n• 要点\n方案\t时间\n暴力\t$O(n^2)$\n", "copied words are plain text, with TeX for formulas and tabs between cells: \(drawn.copied)")
+pane.show(drawnText, selectable: true, text: drawnText.styled)
+let paneSize = pane.size(for: ProposedViewSize(width: 300, height: nil))!
+expect(paneSize.width == 300 && (105...116).contains(paneSize.height), "the pane is as tall as its text, without an empty line below a table: \(paneSize)")
+pane.setSelectedRange(NSRange(location: 1, length: 3))
+let longer = MarkdownText(prose: drawnText.prose + "\n\n再补一句。", size: 14, lead: true)
+pane.show(longer, selectable: true, text: longer.styled)
+expect(pane.selectedRange() == NSRange(location: 1, length: 3), "a selection survives the words that arrive after it")
+let clipboard = NSPasteboard.withUniqueName()
+clipboard.declareTypes(pane.writablePasteboardTypes, owner: nil)
+expect(pane.writeSelection(to: clipboard, type: .string) && clipboard.string(forType: .string) == "哈希表" && clipboard.types?.contains(.rtf) == false, "only the words are copied, not the colors of this window")
+clipboard.releaseGlobally()
+for (tex, display) in [("\\frac{QK^T}{\\sqrt{d_k}}", true), ("\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}", true), ("\\hat{y}_i", false), ("\\text{其中 } x \\ge 0", false)] {
+    expect(Formula(tex, display: display).map { $0.width > 0 && $0.height > 0 } == true, "formulas are typeset: \(tex)")
+}
+expect(Formula("\\notacommand{x}", display: false) == nil && MarkdownText(prose: "看 $\\notacommand{x}$", size: 14).styled().string == "看 notacommand(x)", "a formula that cannot be typeset is written out")
+let canvas = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 60, pixelsHigh: 40, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
+Formula("x^2", display: false)!.draw(at: NSPoint(x: 5, y: 10), size: 24, ink: .black)
+NSGraphicsContext.current = nil
+expect((0..<40).contains { y in (0..<60).contains { x in (canvas.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 } }, "a formula leaves ink")
+expect(CTFontCopyPostScriptName(KaTeXFontProvider.shared.font(for: .mathItalic, size: 10)) as String == "KaTeX_Math-Italic", "the fonts of the formulas are found")
+
+func colored(_ code: String, _ language: String) -> [String] {
+    CodeColor.marks(in: code, language: language).map { color, range in
+        ([(CodeColor.comment, "#"), (CodeColor.keyword, "K"), (CodeColor.text, "T"), (CodeColor.number, "N"), (CodeColor.call, "C")].first { $0.0 == color }?.1 ?? "?") + (code as NSString).substring(with: range)
+    }
+}
+for (code, language, marks) in [
+    ("def f(n):  # 说明\n    return n // 2 + g(\"a#b\")", "python", ["Kdef", "Cf", "## 说明", "Kreturn", "N2", "Cg", "T\"a#b\""]),
+    ("SELECT MAX(x) FROM t -- 最大值", "sql", ["KSELECT", "CMAX", "KFROM", "#-- 最大值"]), ("int left = 0; // 左边", "cpp", ["Kint", "N0", "#// 左边"]), ("if x then f()", "", []), ("return 1", "text", []),
+] { expect(colored(code, language) == marks, "code colors: \(code) → \(colored(code, language))") }
 let decimalAnswer = "F1 stayed at 0.91. We measured it."
 expect(AnswerPrompt.firstSentenceEnd(decimalAnswer, finished:false).map { String(decimalAnswer[..<$0]) } == "F1 stayed at 0.91.", "decimal point is not a sentence boundary")
 expect(AnswerPrompt.firstSentenceEnd("F1 is 0.", finished:false) == nil && AnswerPrompt.firstSentenceEnd("够了。", finished:false) != nil, "streaming punctuation waits for uncertain decimals only")

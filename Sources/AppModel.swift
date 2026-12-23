@@ -78,6 +78,7 @@ final class AppModel: ObservableObject {
     /// "system", "light" or "dark"; applied as the window appearance so AppKit and SwiftUI agree.
     @Published var appearance = UserDefaults.standard.string(forKey:"appearance") ?? "system" { didSet { save("appearance",appearance); windowChange?() } }
     @Published var showAssistantPane = UserDefaults.standard.object(forKey:"showAssistantPane") as? Bool ?? true { didSet { save("showAssistantPane",showAssistantPane); windowChange?() } }
+    @Published var answerFontSize = UserDefaults.standard.object(forKey:"answerFontSize") as? Double ?? 14 { didSet { save("answerFontSize",answerFontSize) } }
     @Published var englishFontSize = UserDefaults.standard.object(forKey:"englishFontSize") as? Double ?? max(8, (UserDefaults.standard.object(forKey:"fontSize") as? Double ?? 28) * 0.68) { didSet { save("englishFontSize",englishFontSize) } }
     @Published var switchingSource = false
     @Published var fontSize = UserDefaults.standard.object(forKey:"fontSize") as? Double ?? 28 { didSet { save("fontSize",fontSize) } }
@@ -163,6 +164,7 @@ final class AppModel: ObservableObject {
         if !Self.appModes.contains(appMode) { appMode = "meeting" }
         assistant.profile = quizMode ? .quiz : .conversation
         assistant.transcriptProvider = { [weak self] in self?.conversation.snapshot(markPartial: true) ?? "" }
+        assistant.onAnswer = { [weak self] reply, question in self?.saveAnswer(reply, to: question) }
     }
     private func resetAnswerContext() {
         quickCapture.invalidate()
@@ -220,7 +222,8 @@ final class AppModel: ObservableObject {
         }
     }
     func selectMicrophone(_ uid: String) {
-        guard uid != microphoneUID, !busy, !switchingSource, !stopping else { return }
+        // Choosing the same input again retries one that did not open or went silent.
+        guard uid != microphoneUID || !microphoneWarning.isEmpty, !busy, !switchingSource, !stopping else { return }
         microphoneUID = uid
         save(Microphone.preference, uid)
         guard running, channels.contains(where: { $0.source == "microphone" }) else { return }
@@ -289,6 +292,7 @@ final class AppModel: ObservableObject {
         else if meetingMode { channels = [SpeechChannel(speaker:.remote,source:"system"),SpeechChannel(speaker:.local,source:"microphone")] }
         else { channels = [SpeechChannel(speaker:nil,source:source)] }
         prepareSession(channels, preserveHistory: preserveHistory)
+        if meetingMode, sampleSeconds == nil { assistant.refreshUploads() }
         let sessionID = generation
         startupTask = Task { [self] in
             do {
@@ -339,7 +343,7 @@ final class AppModel: ObservableObject {
                 for _ in 0..<1800 {
                     if running { break }; try await Task.sleep(nanoseconds:50_000_000); try Task.checkCancellation()
                 }
-                guard running else { throw NSError(domain:"ASR 启动超时",code:1) }
+                guard running else { throw CaptureError(message:"ASR 启动超时") }
                 try Task.checkCancellation()
                 captureStarted = Date()
                 if let duration = sampleSeconds { try startSample(seconds:duration, file:sampleFile, local:sampleLocal) }
@@ -357,7 +361,14 @@ final class AppModel: ObservableObject {
                             status = "请在系统选择器中选择屏幕并确认共享"
                             try await audio.startSystem()
                         } else {
-                            try await audio.startMicrophone(uid: microphoneUID)
+                            do { try await audio.startMicrophone(uid: microphoneUID) }
+                            catch where meetingMode && !(error is CancellationError) {
+                                // Keep listening to the other side; the toolbar says what is missing.
+                                await audio.stop(); channel.capture = nil
+                                microphoneWarning = "麦克风没打开 · \(error.localizedDescription)"
+                                record(["type":"microphone_unavailable","message":error.localizedDescription])
+                                continue
+                            }
                         }
                         record(["type":"capture_started","source":channel.source,"speaker":channel.speaker?.rawValue ?? ""])
                     }
@@ -401,7 +412,7 @@ final class AppModel: ObservableObject {
         captureStarted = nil
         if !preserveHistory {
             history = CaptionHistory(); conversation = ConversationTranscript(); followLatest = true
-            resetAnswerContext()
+            resetAnswerContext(); assistant.forgetPastAnswers()
         }
         live.partials = []; latency = ""; pending = []; activeTranslation = nil; translationWorkerID = nil
         acceptASREvents = true; versions = [:]
@@ -534,7 +545,7 @@ final class AppModel: ObservableObject {
                 let segment = pending.removeFirst()
                 activeTranslation = segment
                 do {
-                    let translated = try await translator.translate(segment.english,glossary:glossary)
+                    let translated = try await translator.translate(segment.english,glossary:glossary,prompts:assistant.prompts)
                     guard translationWorkerID == workerID else { break }
                     guard generation == sessionID, !Task.isCancelled else { break }
                     guard versions[segment.id] == segment.revision else { continue }
@@ -549,7 +560,6 @@ final class AppModel: ObservableObject {
                     guard generation == sessionID, versions[segment.id] == segment.revision else { continue }
                     record(["type":"translation_error","id":segment.id.uuidString,"english":segment.english,"error":error.localizedDescription])
                     history.translate(id:segment.id,chinese:"翻译暂不可用 · 英文已保存")
-                    if !stopping { status = error.localizedDescription }
                 }
                 if translationWorkerID == workerID { activeTranslation = nil }
             }
@@ -631,6 +641,11 @@ final class AppModel: ObservableObject {
     private func record(_ row:[String:Any]) {
         do { try journal?.record(row) } catch { status = "记录保存失败：\(error.localizedDescription)"; if !stopping { Task { await self.stop() } } }
     }
+    private func saveAnswer(_ reply: ModelReply, to question: ManualQuestion?) {
+        let asked = question.map { $0.text.isEmpty ? "（\($0.images.count) 张图片）" : $0.text } ?? ""
+        do { try journal?.answer(reply.text, translation: reply.translation, question: asked, model: reply.sourceModel.title) }
+        catch { fail(error.localizedDescription) }
+    }
     private func fail(_ message:String) {
         record(["type":"error","message":message]); status = message
         let id = generation
@@ -645,7 +660,7 @@ final class AppModel: ObservableObject {
     func openTranscripts() { NSWorkspace.shared.open(transcripts) }
     private func startSample(seconds:Double, file:URL?, local:URL?) throws {
         let sample = try Data(contentsOf:file ?? resources.appendingPathComponent("sample.f32"))
-        guard !sample.isEmpty else { throw NSError(domain:"测试音频缺失",code:2) }
+        guard !sample.isEmpty else { throw CaptureError(message:"测试音频缺失") }
         // One looping source per channel; a meeting's microphone defaults to silence.
         var sources = [sample]
         if channels.count > 1 { sources.append(try local.map { try Data(contentsOf:$0) } ?? Data(count:sample.count)) }

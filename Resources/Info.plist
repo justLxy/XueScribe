@@ -10,7 +10,7 @@
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSHumanReadableCopyright</key><string>Copyright © 2026 吕宣谊. All rights reserved.</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>雪笺使用所选本地或云端服务识别麦克风语音，中文翻译在本机完成。</string>

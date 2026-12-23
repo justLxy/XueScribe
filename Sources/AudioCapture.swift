@@ -36,17 +36,17 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureA
         var iterator = permission.makeAsyncIterator()
         let granted = await iterator.next() ?? false
         try Task.checkCancellation()
-        guard granted else { throw NSError(domain:"麦克风权限未开启，请在系统设置 → 隐私与安全性 → 麦克风中允许雪笺。",code:1) }
+        guard granted else { throw CaptureError(message:"麦克风权限未开启，请在系统设置 → 隐私与安全性 → 麦克风中允许雪笺。") }
         guard let device = Microphone.resolve(uid) else {
-            throw NSError(domain:"所选麦克风未连接，请在音频来源菜单重新选择麦克风。", code:3)
+            throw CaptureError(message:"所选麦克风未连接，请在音频来源菜单重新选择麦克风。")
         }
         microphoneName = device.localizedName
         let input = try AVCaptureDeviceInput(device: device)
         let session = AVCaptureSession()
         let audio = AVCaptureAudioDataOutput()
-        guard session.canAddInput(input) else { throw NSError(domain:"无法打开麦克风 \(device.localizedName)", code:4) }
+        guard session.canAddInput(input) else { throw CaptureError(message:"无法打开麦克风 \(device.localizedName)") }
         session.addInput(input)
-        guard session.canAddOutput(audio) else { throw NSError(domain:"无法接收麦克风音频", code:5) }
+        guard session.canAddOutput(audio) else { throw CaptureError(message:"无法接收麦克风音频") }
         session.addOutput(audio)
         audio.setSampleBufferDelegate(self, queue: audioQueue)
         microphoneSession = session
@@ -57,7 +57,7 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureA
             }
         }
         try Task.checkCancellation()
-        guard started else { throw NSError(domain:"麦克风启动失败，请检查输入设备。", code:6) }
+        guard started else { throw CaptureError(message:"麦克风启动失败，请检查输入设备。") }
         microphoneStarted = ProcessInfo.processInfo.systemUptime
     }
     @MainActor func startSystem() async throws {

@@ -26,10 +26,10 @@ struct GlossaryMatcher {
         }
     }
 
-    func instructions(for english: String, limit: Int = 24) -> String {
+    func instructions(for english: String, limit: Int = 24, verb: String = PromptField.glossaryVerb.definition.text) -> String {
         let range = NSRange(english.startIndex..<english.endIndex,in:english)
         return rules.lazy.compactMap { rule in
-            rule.expression.firstMatch(in:english,range:range) == nil ? nil : "\(rule.source) 翻译成 \(rule.target)"
+            rule.expression.firstMatch(in:english,range:range) == nil ? nil : [rule.source, verb, rule.target].filter { !$0.isEmpty }.joined(separator: " ")
         }.prefix(limit).joined(separator:"\n")
     }
 }
@@ -120,12 +120,12 @@ final class Translator {
     func start(resources: URL, model: URL, log: URL) async throws {
         // Obtain an unused loopback port; child startup verifies binding through authenticated health.
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw NSError(domain:"无法创建本地端口",code:1) }
+        guard fd >= 0 else { throw CaptureError(message:"无法创建本地端口") }
         var socketOpen = true
         defer { if socketOpen { close(fd) } }
         var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET); address.sin_addr.s_addr = inet_addr("127.0.0.1")
         let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-        guard bound == 0 else { throw NSError(domain:"无法绑定本地端口",code:2) }
+        guard bound == 0 else { throw CaptureError(message:"无法绑定本地端口") }
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
         port = Int(UInt16(bigEndian: address.sin_port))
@@ -140,17 +140,16 @@ final class Translator {
         try p.run(); process = p
         for _ in 0..<120 {
             try Task.checkCancellation()
-            guard p.isRunning else { throw NSError(domain:"翻译引擎未能启动，请查看 llama 日志",code:3) }
+            guard p.isRunning else { throw CaptureError(message:"翻译引擎未能启动，请查看 llama 日志") }
             var request = URLRequest(url: URL(string:"http://127.0.0.1:\(port)/health")!); request.timeoutInterval = 1
             if let (_, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 { return }
             try await Task.sleep(nanoseconds: 500_000_000)
         }
-        stop(); throw NSError(domain:"翻译模型加载超时",code:4)
+        stop(); throw CaptureError(message:"翻译模型加载超时")
     }
-    func translate(_ english: String, glossary: String) async throws -> String {
+    func translate(_ english: String, glossary: String, prompts: PromptSettings) async throws -> String {
         if glossaryMatcher.source != glossary { glossaryMatcher = GlossaryMatcher(glossary) }
-        let matches = glossaryMatcher.instructions(for:english)
-        let prompt = (matches.isEmpty ? "" : "参考下面的翻译：\n\(matches)\n") + "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n" + english
+        let prompt = prompts.translation(english, glossary: glossaryMatcher)
         var request = URLRequest(url:URL(string:"http://127.0.0.1:\(port)/v1/chat/completions")!)
         request.httpMethod = "POST"; request.setValue("application/json",forHTTPHeaderField:"Content-Type"); request.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject:["messages":[["role":"user","content":prompt]],"temperature":0.7,"top_p":0.6,"top_k":20,"repeat_penalty":1.05,"max_tokens":256,"stream":false])
@@ -160,7 +159,7 @@ final class Translator {
               let choice = (obj["choices"] as? [[String:Any]])?.first,
               choice["finish_reason"] as? String == "stop",
               let message = choice["message"] as? [String:Any], let text = message["content"] as? String, !text.isEmpty else {
-            throw NSError(domain:"翻译请求失败或输出被截断",code:5)
+            throw CaptureError(message:"翻译请求失败或输出被截断")
         }
         return text.trimmingCharacters(in:.whitespacesAndNewlines)
     }

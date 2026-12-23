@@ -3,12 +3,17 @@ import Foundation
 /// Drives the actual request builder, streaming reader and local translation queue without credentials or a network.
 private final class MeetingTransport: URLProtocol {
     struct AnswerRequest {
+        let path: String
+        let thinking: String?
+        let system: String?
         let texts: [String]
         let images: Int
         let cache: String?
     }
     private static let lock = NSLock()
     private static var requests: [AnswerRequest] = []
+    private static var translation: String?
+    static var lastTranslation: String? { lock.withLock { translation } }
     private static var waitingCaches: [MeetingTransport] = []
     private static var uploads = 0
     private static var rejectCached = false
@@ -46,6 +51,9 @@ private final class MeetingTransport: URLProtocol {
     override func startLoading() {
         guard let url = request.url else { return }
         if url.host == "127.0.0.1" {
+            let json = (try? JSONSerialization.jsonObject(with: requestBody())) as? [String: Any]
+            let message = (json?["messages"] as? [[String: String]])?.first?["content"]
+            Self.lock.withLock { Self.translation = message }
             reply(#"{"choices":[{"finish_reason":"stop","message":{"content":"测试译文"}}]}"#)
         } else if url.path.hasSuffix("/cachedContents") {
             Self.lock.withLock { Self.waitingCaches.append(self) }
@@ -55,7 +63,12 @@ private final class MeetingTransport: URLProtocol {
         } else if url.path.contains("streamGenerateContent") {
             let json = (try? JSONSerialization.jsonObject(with: requestBody())) as? [String: Any]
             let parts = (json?["contents"] as? [[String: Any]])?.first?["parts"] as? [[String: Any]] ?? []
-            let answer = AnswerRequest(texts: parts.compactMap { $0["text"] as? String },
+            let system = json?["systemInstruction"] as? [String: Any]
+            let config = json?["generationConfig"] as? [String:Any]
+            let level = (config?["thinkingConfig"] as? [String:Any])?["thinkingLevel"] as? String
+            let answer = AnswerRequest(path: url.path, thinking: level,
+                                       system: (system?["parts"] as? [[String: String]])?.first?["text"],
+                                       texts: parts.compactMap { $0["text"] as? String },
                                        images: parts.filter { $0["inlineData"] != nil }.count,
                                        cache: json?["cachedContent"] as? String)
             let expired = Self.lock.withLock {
@@ -65,14 +78,20 @@ private final class MeetingTransport: URLProtocol {
             }
             if expired { reply(#"{"error":{"message":"CachedContent not found"}}"#, status: 404); return }
             if answer.texts.contains(where: { $0.contains("quiz-source-fixture") }) {
-                if url.path.contains(AnswerModel.neon.rawValue + ":") {
+                let busyHelium = url.path.contains(AnswerModel.helium.rawValue + ":") &&
+                    answer.texts.contains(where: { $0.contains("quiz-source-fixture-busy") })
+                if url.path.contains(AnswerModel.neon.rawValue + ":") || busyHelium {
                     reply(#"{"error":{"message":"busy"}}"#, status: 429); return
                 }
-                let letter = url.path.contains(AnswerModel.hydrogen.rawValue + ":") ? "C" :
+                let letter = url.path.contains(AnswerModel.helium.rawValue + ":") ? "C" :
                     (url.path.contains(AnswerModel.flash.rawValue + ":") ? "B" : "D")
                 let event = #"{"candidates":[{"content":{"parts":[{"text":"\#(letter)"}]},"finishReason":"STOP"}]}"#
                 reply("data: \(event)\n\n", mime: "text/event-stream")
                 return
+            }
+            if answer.texts.contains(where: { $0.contains("no-question-fixture") }) {
+                let event = #"{"candidates":[{"content":{"parts":[{"text":"\#(AnswerPrompt.idle)"}]},"finishReason":"STOP"}]}"#
+                reply("data: \(event)\n\n", mime: "text/event-stream"); return
             }
             let partial = url.path.contains(AnswerModel.flash.rawValue + ":")
             let event = partial
@@ -179,6 +198,23 @@ private final class DrainingRecognizer: ASRProvider {
     let empty = try Data(contentsOf: untranslated)
     expect(empty.isEmpty, "removing an untranslated segment rewrites the saved original")
 
+    let minutes = try TranscriptJournal(root: root)
+    let asked = CaptionSegment(english: "Why did you pick Redis?")
+    try minutes.upsert(asked, speaker: "对方")
+    try minutes.answer("It keeps hot data in memory.\nReads stay fast.", translation: "热数据放在内存里。", question: "帮我回答", model: "3.6 Fixture")
+    try minutes.upsert(CaptionSegment(english: "That makes sense."), speaker: "对方")
+    let corrected = CaptionSegment(id: asked.id, english: "Why did you pick Redis over Memcached?", revision: 1)
+    try minutes.upsert(corrected, speaker: "对方")
+    try minutes.translated(corrected, chinese: "为什么选 Redis？", latency: 0.1)
+    try minutes.finish()
+    let page = try String(contentsOf: minutes.directory.appendingPathComponent("transcript.txt"), encoding: .utf8)
+    let places = ["over Memcached?\n中文: 为什么选 Redis？", "AI 回答 · 3.6 Fixture\n问题: 帮我回答\nIt keeps hot data in memory.\nReads stay fast.\n中文: 热数据放在内存里。\n\n", "That makes sense."]
+        .map { page.range(of: $0)?.lowerBound }
+    expect(places.allSatisfy { $0 != nil } && places[0]! < places[1]! && places[1]! < places[2]! && page.components(separatedBy: "AI 回答").count == 2,
+           "a saved answer keeps its place when the line before it is corrected")
+    let rows = try String(contentsOf: minutes.directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+    expect(rows.components(separatedBy: #""type":"answer""#).count == 2, "the event log holds the answer once")
+
     let prefs = UserDefaults(suiteName: UUID().uuidString)!
     expect(ASRProviderKind.selection(for: "meeting", defaults: prefs) == .bilingual &&
            ASRProviderKind.selection(for: "transcription", defaults: prefs) == .local, "new meeting and transcription defaults match their languages")
@@ -215,10 +251,16 @@ private final class DrainingRecognizer: ASRProvider {
     app.prepareSession([next], preserveHistory: false)
     expect(app.assistant.question == nil && !app.assistant.generating && app.assistant.transcriptProvider?() == "",
            "fresh session clears a running answer and its context")
+    let earlier = AnswerAssistant.PastAnswer(askedAt: Date(), question: nil, replies: [ModelReply(model: .flash, text: "Earlier answer.")], transcript: "")
+    app.assistant.reopen(earlier)
+    app.prepareSession([next], preserveHistory: true)
+    expect(app.assistant.replies.first?.text == "Earlier answer.", "changing the microphone or model keeps the answer")
+    app.prepareSession([next], preserveHistory: false)
+    expect(app.assistant.replies.isEmpty && app.assistant.pastAnswers.isEmpty, "a fresh session starts with no earlier answers")
     await app.stop()
 
-    let assistant = AnswerAssistant(support: root.appendingPathComponent("questions"),
-                                    client: GeminiClient(endpoint: .studio(key: "fixture"), session: transport))
+    let client = GeminiClient(endpoint: .studio(key: "fixture"), session: transport)
+    let assistant = AnswerAssistant(support: root.appendingPathComponent("questions"), client: client, promptDefaults: prefs)
     assistant.backend = .studio
     assistant.selectedModels = [.flashLite, .flash]
     var transcript = "对方：First question?"
@@ -227,6 +269,17 @@ private final class DrainingRecognizer: ASRProvider {
     let previous = MeetingTransport.observed.count
     assistant.generate()
     expect(assistant.meetingNotice == "问题尚未说完" && !assistant.generating && assistant.replies.isEmpty && MeetingTransport.observed.count == previous, "dangling ASR stops before any request")
+    let earlyQuestion = "对方（识别中）：Why did you pick Redis instead of"
+    transcript = earlyQuestion
+    assistant.generate()
+    transcript = "对方：Why did you pick Redis instead of Memcached?"
+    try await until("early answer completed") { !assistant.generating }
+    let earlyRequests = MeetingTransport.observed.dropFirst(previous)
+    expect(earlyRequests.count == 2 && earlyRequests.allSatisfy {
+        $0.texts.joined().contains(earlyQuestion) && !$0.texts.joined().contains("Memcached") &&
+        $0.texts.last?.contains(AnswerPrompt.liveAnswerRule) == true
+    }, "an early click sends the live snapshot once per selected model without waiting for the missing comparison")
+    expect(assistant.meetingNotice.isEmpty && assistant.primaryCopyTarget?.text == "A complete answer.", "an early click can return a usable answer")
     transcript = "对方：First question?"
     let markdown = root.appendingPathComponent("notes.md")
     try "local fixture knowledge".write(to: markdown, atomically: true, encoding: .utf8)
@@ -247,10 +300,13 @@ private final class DrainingRecognizer: ASRProvider {
     try await until("cache becomes available") { assistant.cacheStates[.flashLite] == .ready && assistant.cacheStates[.flash] == .ready }
 
     transcript = "对方：Second question?"
+    assistant.prompts[.english] = "English fixture"
     MeetingTransport.expireNextCache()
     assistant.retryModel(.flashLite)
     try await until("card retry completed") { !assistant.generating }
     expect(MeetingTransport.observed.last?.texts.joined().contains("First question?") == true && MeetingTransport.observed.last?.cache == nil, "expired cache retries directly with original transcript")
+    expect(MeetingTransport.observed.suffix(2).allSatisfy { $0.texts.last?.contains("English fixture") == true } &&
+           MeetingTransport.observed.dropLast().last?.cache != nil, "changed language rule reaches both warm cache and expired-cache retry")
     assistant.selectMode(assistant.mode == .short ? .detailed : .short)
     try await until("length switch completed") { !assistant.generating }
     expect(MeetingTransport.observed.last?.texts.joined().contains("First question?") == true, "changing length keeps the original question")
@@ -262,6 +318,14 @@ private final class DrainingRecognizer: ASRProvider {
     assistant.generate()
     try await until("fresh transcript answer completed") { !assistant.generating }
     expect(MeetingTransport.observed.last?.texts.joined().contains("Second question?") == true, "explicit transcript generation reads the latest turn")
+    transcript = "对方：为什么要用缓存？\n对方（识别中）：如果去掉"
+    let beforeChinese = MeetingTransport.observed.count
+    assistant.generate()
+    try await until("cached early answer completed") { !assistant.generating }
+    let chineseRequests = MeetingTransport.observed.dropFirst(beforeChinese)
+    expect(chineseRequests.count == 2 && chineseRequests.contains { $0.cache != nil } &&
+           chineseRequests.allSatisfy { $0.texts.joined().contains(transcript) && $0.texts.last?.contains(AnswerPrompt.liveAnswerRule) == true },
+           "a dangling follow-up keeps the earlier question and the answer cue with cached materials")
 
     for n in 0..<AnswerAssistant.maxAttachments {
         assistant.attach([ImageAttachment(data: Data([UInt8(n)]), mimeType: "image/jpeg")])
@@ -271,26 +335,155 @@ private final class DrainingRecognizer: ASRProvider {
     try await until("full screenshot queue reports capacity") { !assistant.composerMessage.isEmpty }
     expect(assistant.question == nil && assistant.attachments.count == 6 && !assistant.generating, "full queue cannot send an older set of images")
     assistant.clearComposer()
+    assistant.prompts[.reference] = "Library "
+    assistant.prompts[.manual] = "Question fixture"
+    assistant.prompts[.followUp] = "Reference fixture"
     assistant.draft = "请解释图上的数值"; assistant.attach([ImageAttachment(data: Data([7]), mimeType: "image/jpeg")])
     assistant.ask()
     try await until("image answer completed") { !assistant.generating }
+    let imageRequest = MeetingTransport.observed.last!
+    expect(imageRequest.cache == nil && imageRequest.texts.joined().contains("[Library notes.md]") &&
+           imageRequest.texts.joined().contains("Question fixture") && !imageRequest.texts.joined().contains("English fixture"),
+           "edited file labels invalidate both file parts and the warm cache without leaking meeting cues")
     assistant.beginFollowUp(to: assistant.replies.first!)
     assistant.draft = "这个数怎么来的？"; assistant.ask()
     try await until("image follow-up completed") { !assistant.generating }
     expect(MeetingTransport.observed.last?.images == 1 && MeetingTransport.observed.last?.texts.joined().contains("请解释图上的数值") == true, "follow-up retains the original image and question")
+    expect(MeetingTransport.observed.last?.texts.joined().contains("Reference fixture") == true, "follow-up header applied")
     assistant.generate()
     assistant.profile = .quiz
     await Task.yield()
     expect(!assistant.generating && assistant.replies.isEmpty && assistant.question == nil && assistant.menuBarReply == nil, "switching modes cancels a running meeting answer")
     assistant.quizUsesDocuments = false
     assistant.flashFallback = true
-    assistant.selectedModels = [.flashLite, .hydrogen, .neon]
+    assistant.selectedModels = [.flashLite, .helium, .neon]
+    assistant.prompts[.quiz] = "Quiz fixture"
+    let startQuiz = MeetingTransport.observed.count
     assistant.draft = "quiz-source-fixture"
     assistant.ask()
     try await until("quiz finishes after a 429 fallback") { !assistant.generating }
     expect(assistant.quizResults.menuTitle(budget: 44) == "B′ · C · D",
            "a real 429 response in the fixture marks the original quiz position without showing model names")
-    expect(assistant.primaryCopyTarget?.text == "C" && assistant.menuBarReply?.model == .hydrogen,
+    expect(assistant.primaryCopyTarget?.text == "C" && assistant.menuBarReply?.model == .helium,
            "primary answer matches the preferred actual model after fallback")
+    let quiz = MeetingTransport.observed.dropFirst(startQuiz)
+    expect(!quiz.isEmpty && quiz.allSatisfy { $0.system == "Quiz fixture" && $0.texts == ["<<<\nquiz-source-fixture\n>>>"] },
+           "quiz and fallback contain only quiz system and source, no hidden final rule")
+    assistant.selectedModels = [.helium]
+    assistant.setThinking(.minimal, for: .helium)
+    assistant.draft = "quiz-source-fixture-busy"
+    assistant.ask()
+    try await until("Helium falls back on 429") { !assistant.generating }
+    let pair = MeetingTransport.observed.suffix(2)
+    expect(pair.first?.path.contains("gemini-helium:") == true && pair.first?.thinking == "minimal" &&
+           pair.last?.path.contains("gemini-3.8-flash:") == true && pair.last?.thinking == "low" &&
+           assistant.replies.first?.answeredBy == .flash && assistant.replies.first?.fellBack == true,
+           "429 switches Helium to Flash with a supported thinking level and marks the actual responder")
+    let image = ImageAttachment(data:Data([7]), mimeType:"image/jpeg")
+    assistant.prompts[.base] = "System fixture"
+    assistant.prompts[.custom] = "Preference fixture"
+    assistant.prompts[.imagesOnly] = "Describe fixture"
+    assistant.prompts[.short] = "Short fixture"
+    assistant.prompts[.coding] = "Coding fixture"
+    try await client.streamAnswer(model:.flashLite, prompts:assistant.prompts, fileParts:[], cache:nil, transcript:"",
+                                  question:ManualQuestion(text:"",images:[image]), mode:.short, thinking:.low, quiz:false) { _ in }
+    let standalone = MeetingTransport.observed.last!
+    expect(standalone.images == 1 && standalone.system == "System fixture\n\nPreference fixture" &&
+           standalone.texts == ["Question fixture\n<<<\nDescribe fixture\n>>>","Short fixture\nCoding fixture"],
+           "image-only request includes user rules once, without filler or a missing-transcript note")
+    try await client.streamAnswer(model:.helium, prompts:assistant.prompts, fileParts:[], cache:nil,
+                                  transcript:"对方：Why choose K=3?", question:nil, mode:.short,
+                                  thinking:.xhigh, quiz:false) { _ in }
+    let helium = MeetingTransport.observed.last!
+    expect(helium.path.hasSuffix("/models/gemini-helium:streamGenerateContent") && helium.thinking == "xhigh" &&
+           helium.cache == nil && helium.system == standalone.system, "AI Studio sends Helium with selected thinking and meeting prompt")
+    assistant.prompts[.translate] = "Translation fixture"
+    _ = try await Translator(session:transport).translate("Source text", glossary:"", prompts:assistant.prompts)
+    expect(MeetingTransport.lastTranslation == "Translation fixture\n\nSource text", "local translation receives only its configured prompt and source")
+    assistant.prompts[.testQuestion] = "Ping fixture"
+    try await client.testConnection(model:.flashLite, prompts:assistant.prompts, thinking:.low)
+    expect(MeetingTransport.observed.last?.texts == ["Ping fixture"] && MeetingTransport.observed.last?.system == nil,
+           "connection test is independent of meeting prompts and context")
+    expect(PromptSettings(defaults:prefs) == assistant.prompts, "assistant persists edits automatically")
+    assistant.prompts = PromptSettings()
+    expect(PromptSettings(defaults:prefs) == PromptSettings(), "assistant persists full reset")
+
+    // An answer survives a failed screenshot, the next click and a cleared pane.
+    let desk = AnswerAssistant(support: root.appendingPathComponent("desk"), client: client, promptDefaults: UserDefaults(suiteName: UUID().uuidString)!)
+    desk.backend = .studio
+    desk.selectedModels = [.flashLite]
+    var turn = "对方：First question?"
+    desk.transcriptProvider = { turn }
+    var recorded: [String] = []
+    desk.onAnswer = { reply, question in recorded.append((question?.text ?? "转录") + "：" + reply.text) }
+    desk.report("截图失败")
+    expect(desk.errorMessage == "截图失败" && desk.composerMessage.isEmpty, "with no answer on screen a problem is shown in its place")
+    desk.generate()
+    desk.report("截图失败")
+    expect(desk.generating && desk.composerMessage == "截图失败" && desk.errorMessage.isEmpty, "a failed screenshot does not cancel a running answer")
+    try await until("answer finishes after a failed screenshot") { !desk.generating }
+    desk.report("截图失败")
+    expect(desk.replies.first?.text == "A complete answer." && desk.pastAnswers.isEmpty, "a failed screenshot does not clear a finished answer")
+    turn = "对方：no-question-fixture"
+    desk.generate()
+    expect(desk.composerMessage.isEmpty && desk.pastAnswers.map(\.transcript) == ["对方：First question?"], "the next click clears the old problem and keeps the old answer")
+    try await until("status arrives") { !desk.generating }
+    expect(desk.replies.first?.isMeetingStatus == true, "fixture returns the idle status")
+    turn = "对方：Second question?"
+    desk.draft = "能举个例子吗？"; desk.ask()
+    try await until("typed answer arrives") { !desk.generating }
+    expect(desk.pastAnswers.count == 1, "a status is not kept as an answer")
+    desk.report("截图失败")
+    desk.dismiss()
+    expect(!desk.hasContent && desk.composerMessage.isEmpty && desk.pastAnswers.map { $0.question?.text } == [nil, "能举个例子吗？"] &&
+           desk.pastAnswers[0].title.hasSuffix("A complete answer.") && desk.pastAnswers[1].title.hasSuffix("问：能举个例子吗？"), "clearing the pane keeps its answer in the list")
+    expect(recorded == ["转录：A complete answer.", "能举个例子吗？：A complete answer."], "each finished answer is recorded once and a status never")
+
+    desk.profile = .quiz
+    desk.draft = "quiz-source-fixture"; desk.ask()
+    try await until("quiz answer arrives") { !desk.generating }
+    desk.profile = .conversation
+    expect(desk.pastAnswers.count == 2 && recorded.count == 2, "quiz answers are neither kept nor recorded")
+    desk.reopen(desk.pastAnswers[0])
+    expect(desk.replies.first?.text == "A complete answer." && desk.question == nil && desk.pastAnswers.map { $0.question?.text } == ["能举个例子吗？"], "a reopened answer leaves the list")
+    desk.beginFollowUp(to: desk.replies[0])
+    expect(desk.followUp?.transcript == "对方：First question?", "a follow-up to a reopened answer uses what was heard then")
+    desk.retryModel(.flashLite)
+    try await until("reopened answer retried") { !desk.generating }
+    expect(MeetingTransport.observed.last?.system == PromptSettings().system && MeetingTransport.observed.last?.texts.joined().contains("First question?") == true,
+           "a reopened answer is retried as a meeting answer even after quiz mode")
+    desk.reopen(desk.pastAnswers[0])
+    expect(desk.pastAnswers.map(\.transcript) == ["对方：First question?"] && desk.question?.text == "能举个例子吗？", "switching between answers loses neither")
+    turn = "对方：Third question?"
+    for _ in 0..<AnswerAssistant.maxPastAnswers + 2 {
+        desk.generate()
+        try await until("repeated answer arrives") { !desk.generating }
+    }
+    expect(desk.pastAnswers.count == AnswerAssistant.maxPastAnswers && !desk.pastAnswers.contains { $0.transcript.contains("First") }, "the list drops its oldest answers")
+    desk.forgetPastAnswers()
+    expect(desk.pastAnswers.isEmpty && desk.hasContent, "a new session empties the list")
+
+    // Starting a meeting renews an expired file reference, and only that.
+    func library(_ name: String, expires: Date) throws -> AnswerAssistant {
+        let folder = root.appendingPathComponent(name), files = folder.appendingPathComponent("Knowledge")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let document = KnowledgeDocument(id: UUID(), name: "brief.pdf", remoteName: "files/a", remoteURI: "https://example.invalid/files/a",
+                                         expiresAt: expires, mimeType: "application/pdf", fileExtension: "pdf")
+        try JSONEncoder().encode([document]).write(to: files.appendingPathComponent("library.json"))
+        try Data("%PDF-1.4".utf8).write(to: files.appendingPathComponent(document.id.uuidString + ".pdf"))
+        return AnswerAssistant(support: folder, client: client, promptDefaults: UserDefaults(suiteName: UUID().uuidString)!)
+    }
+    let uploads = MeetingTransport.uploadCount
+    let stale = try library("stale", expires: Date().addingTimeInterval(60))
+    stale.refreshUploads()
+    try await until("expired reference is uploaded") { MeetingTransport.uploadCount > uploads }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    expect(stale.documents.count == 1 && MeetingTransport.uploadCount == uploads + 1, "launch and meeting start share one upload")
+    stale.refreshUploads()
+    try await until("a failed upload is tried again at the next start") { MeetingTransport.uploadCount == uploads + 2 }
+    let fresh = try library("fresh", expires: Date().addingTimeInterval(24 * 3600))
+    fresh.refreshUploads()
+    try await Task.sleep(nanoseconds: 50_000_000)
+    expect(fresh.documents.count == 1 && MeetingTransport.uploadCount == uploads + 2, "a valid reference is not uploaded again")
     MeetingTransport.releaseCaches()
 }

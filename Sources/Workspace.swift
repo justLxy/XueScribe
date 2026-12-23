@@ -401,12 +401,12 @@ struct WorkspaceView: View {
             }
             if model.quizMode {
                 // Transcript pane is not built at all: nothing to render or update.
-                QuizPane(assistant: model.assistant, fontSize: max(14, min(model.englishFontSize, 22)))
+                QuizPane(assistant: model.assistant)
             } else {
                 SplitPane(showRight: model.assistantVisible) {
                     TranscriptPane(model: model)
                 } right: {
-                    AnswerPane(assistant: model.assistant, fontSize: max(14, min(model.englishFontSize, 22)))
+                    AnswerPane(assistant: model.assistant, fontSize: model.answerFontSize)
                 }
             }
         }
@@ -651,7 +651,7 @@ private struct WorkspaceToolbar: View {
 
     private var statusText: String {
         if model.switchingSource { return "正在切换输入…" }
-        if !model.microphoneWarning.isEmpty { return "麦克风无信号" }
+        if !model.microphoneWarning.isEmpty { return model.microphoneWarning.components(separatedBy: " · ")[0] }
         if model.running && model.status.hasPrefix("正在聆听") { return "正在聆听" }
         if model.running || model.busy { return model.status }
         if model.status.hasPrefix("就绪") || model.status.hasPrefix("已停止") { return "未在转录" }
@@ -675,7 +675,8 @@ private struct WorkspaceToolbar: View {
                 Text(statusText).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
         }
-        .help(model.microphoneWarning.isEmpty ? model.status : model.microphoneWarning + "，请检查音频来源中的麦克风")
+        .help(model.microphoneWarning.isEmpty ? model.status
+              : model.microphoneWarning + (model.microphoneWarning.hasSuffix("。") ? "" : "，请检查音频来源中的麦克风"))
         .accessibilityLabel(model.microphoneWarning.isEmpty ? (model.running ? "正在转录" : "未在转录") : model.microphoneWarning)
     }
 
@@ -904,7 +905,9 @@ private struct TranscriptEmptyState: View {
                     .symbolEffect(.variableColor.iterative, isActive: running)
                 if !microphoneWarning.isEmpty {
                     Text(microphoneWarning).font(.system(size: 13, weight: .semibold)).foregroundStyle(.orange)
-                    Text("请打开上方音频来源菜单，检查所选麦克风。")
+                        .multilineTextAlignment(.center)
+                    // A message that already says what to do needs no second hint.
+                    Text(microphoneWarning.hasSuffix("。") ? "对方的声音照常转录。" : "请打开上方音频来源菜单，检查所选麦克风。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(running ? "正在聆听" : "尚未开始转录").font(.system(size: 13, weight: .semibold))
@@ -1388,7 +1391,7 @@ private struct Composer: View {
             if let ref = assistant.followUp {
                 HStack(spacing: 6) {
                     Label("追问 \(ref.model.shortTitle)", systemImage: "arrowshape.turn.up.left")
-                    Text(ref.answer).lineLimit(1).foregroundStyle(.secondary)
+                    Text(Markdown.preview(ref.answer)).lineLimit(1).foregroundStyle(.secondary)
                     Spacer(minLength: 2)
                     IconButton(icon: "xmark", help: "取消引用") { assistant.cancelFollowUp() }
                 }.font(.caption)
@@ -1431,12 +1434,13 @@ private struct Composer: View {
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.visible)
-                    .help("点击勾选一个或多个 AI 模型（按速度依次展示）")
+                    .help("点击勾选一个或多个 AI 模型并行回答")
                     .layoutPriority(1)
                     ThinkingMenu(assistant: assistant)
                 } else {
-                    Text(assistant.composerMessage)
-                        .font(.system(size: 10.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.tail)
+                    Text(assistant.composerMessage).font(.system(size: 10.5))
+                        .foregroundStyle(stealth ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                        .lineLimit(1).truncationMode(.tail).help(assistant.composerMessage)
                 }
                 Spacer(minLength: 4)
                 Button { assistant.ask() } label: {
@@ -1454,8 +1458,8 @@ private struct Composer: View {
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 8)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(stealth ? 0.02 : 0.045)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(stealth ? 0.08 : 0.1), lineWidth: 0.5))
-        // Stay readable while a question is being written, even if the pointer moves away.
-        .stealthFade(resting: assistant.draft.isEmpty && assistant.attachments.isEmpty ? 0 : 1)
+        // Stay readable while a question is being written or a problem is shown, even if the pointer moves away.
+        .stealthFade(resting: assistant.draft.isEmpty && assistant.attachments.isEmpty && assistant.composerMessage.isEmpty ? 0 : 1)
         .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
@@ -1532,6 +1536,50 @@ private struct ThinkingMenu: View {
     }
 }
 
+extension NSTextView {
+    /// SwiftUI probes multiple widths, including narrow ones after the final layout, so the container is put back.
+    func height(fitting width: CGFloat) -> CGFloat? {
+        guard let container = textContainer, let layout = layoutManager else { return nil }
+        let originalSize = container.size
+        defer { if container.size != originalSize { container.size = originalSize } }
+        if originalSize.width != width {
+            container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        }
+        layout.ensureLayout(for: container)
+        return ceil(layout.usedRect(for: container).height)
+    }
+}
+
+/// Code inside an answer, with its own copy button.
+private struct CodeBlock: View {
+    let part: AnswerPart
+    let fontSize: Double
+    /// False while the block is still arriving, so half a function cannot be copied.
+    let complete: Bool
+    @StateObject private var copied = HoverState()
+    @Environment(\.stealthChrome) private var stealth
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(part.language ?? "").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.tertiary)
+                Spacer(minLength: 4)
+                IconButton(icon: copied.on ? "checkmark" : "doc.on.doc", help: "复制代码", active: copied.on, disabled: !complete) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(part.text, forType: .string)
+                    copied.on = true
+                    Task { try? await Task.sleep(nanoseconds: 1_200_000_000); copied.on = false }
+                }
+            }
+            .stealthFade()
+            CodeText(code: part.text, language: part.language ?? "", size: fontSize * 0.9).overlay(CursorRegion(cursor: .iBeam))
+        }
+        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(stealth ? 0.02 : 0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+    }
+}
+
 /// Observes only AnswerAssistant, so streamed tokens never re-render the transcript.
 private struct AnswerPane: View {
     @ObservedObject var assistant: AnswerAssistant
@@ -1550,6 +1598,23 @@ private struct AnswerPane: View {
             NSPasteboard.general.setString(target.text, forType: .string)
             assistant.markCopied()
         }
+    }
+
+    private var pastMenu: some View {
+        Menu {
+            ForEach(assistant.pastAnswers.reversed()) { past in
+                Button(past.title) { assistant.reopen(past) }
+            }
+        } label: {
+            Image(systemName: "clock.arrow.circlepath").font(.system(size: 13)).foregroundStyle(.secondary)
+                .frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        // A borderless menu draws its icon in the primary color, darker than the buttons beside it.
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("之前的回答")
+        .accessibilityLabel("之前的回答")
     }
 
     private func header(compact: Bool) -> some View {
@@ -1572,6 +1637,7 @@ private struct AnswerPane: View {
                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).fixedSize()
                 .help("Short 通常用 2–3 句回答并给出依据，Detailed 用 4–6 句展开解释")
             }
+            if !assistant.pastAnswers.isEmpty { pastMenu }
             IconButton(icon: "arrow.clockwise", help: "重新生成") { assistant.regenerate() }
             copyButton
             IconButton(icon: "xmark", help: "清除回答", disabled: !assistant.hasContent) { assistant.dismiss() }
@@ -1582,7 +1648,7 @@ private struct AnswerPane: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("你的问题").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.tertiary).kerning(0.6)
             if let ref = question.followUp {
-                Text("追问 \(ref.model.shortTitle) · \(ref.answer)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text("追问 \(ref.model.shortTitle) · \(Markdown.preview(ref.answer))").font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             if !question.images.isEmpty {
                 HStack(spacing: 8) {
@@ -1598,22 +1664,22 @@ private struct AnswerPane: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Workspace.separator).frame(height: 1) }
     }
 
-    private func meetingBody(_ reply: ModelReply) -> Text {
-        let text = reply.text
-        let end = AnswerPrompt.firstSentenceEnd(text, finished: !reply.generating) ?? text.endIndex
-        let lead = Text(verbatim: String(text[..<end])).fontWeight(.semibold)
-        return Text("\(lead)\(Text(verbatim: String(text[end...])))")
-    }
-
     private func replyTextBlock(_ reply: ModelReply) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            meetingBody(reply).font(.system(size: fontSize)).foregroundStyle(reply.isMeetingStatus ? .secondary : .primary)
-                .lineSpacing(fontSize * 0.32).captionTextSelection()
+        let parts = AnswerPrompt.parts(of: reply.text), finished = !reply.generating || !reply.translation.isEmpty
+        return VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                if part.isCode {
+                    CodeBlock(part: part, fontSize: fontSize, complete: finished || index < parts.count - 1)
+                } else {
+                    MarkdownText(prose: part.text, size: fontSize, lead: index == 0, finished: finished || index < parts.count - 1, dim: reply.isMeetingStatus)
+                        .overlay(CursorRegion(cursor: .iBeam))
+                }
+            }
             if !reply.translation.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("中文翻译").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.tertiary).kerning(0.6)
-                    Text(reply.translation).font(.system(size: fontSize * 0.94)).foregroundStyle(.secondary)
-                        .lineSpacing(fontSize * 0.3).captionTextSelection()
+                    MarkdownText(prose: reply.translation, size: fontSize * 0.94, finished: !reply.generating, dim: true)
+                        .overlay(CursorRegion(cursor: .iBeam))
                 }
                 .padding(.top, 12)
                 .overlay(alignment: .top) { Rectangle().fill(Workspace.separator).frame(height: 1) }
@@ -1800,7 +1866,6 @@ private struct AnswerPane: View {
 /// No headers, cards, model menus or thinking chips; those live in Settings.
 private struct QuizPane: View {
     @ObservedObject var assistant: AnswerAssistant
-    let fontSize: Double
     @StateObject private var metrics = ComposerMetrics()
     @Environment(\.stealthChrome) private var stealth
 

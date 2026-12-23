@@ -147,7 +147,9 @@ int main(int argc, char** argv) {
     config.enable_endpoint = 1;
     config.rule1_min_trailing_silence = 2.4f;
     config.rule2_min_trailing_silence = 2.0f;
-    config.rule3_min_utterance_length = 30.0f;
+    // Rule 3 closes an utterance at a fixed length, mid-word if need be. At 30 s it cut one in
+    // seven meeting sentences; keep it only as a backstop for speech without a single pause.
+    config.rule3_min_utterance_length = 600.0f;
     const SherpaOnnxOnlineRecognizer* rec = SherpaOnnxCreateOnlineRecognizer(&config);
     if (!rec) { fprintf(stderr, "ASR: failed to create X-ASR recognizer\n"); return 2; }
     const SherpaOnnxOnlineStream* stream = SherpaOnnxCreateOnlineStream(rec);

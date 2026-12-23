@@ -19,14 +19,17 @@ clang++ -O2 -std=c++17 Bridge/asr_bridge.cpp -I Dependencies/include -L "$runtim
 mkdir -p "$runtime/sherpa/bin"
 clang++ -O2 -std=c++17 Bridge/xasr_bridge.cpp -I Dependencies/include -L "$runtime/sherpa/lib" -lsherpa-onnx-c-api -Wl,-rpath,@executable_path/../lib -o "$runtime/sherpa/bin/xasr-bridge"
 rm -f "$app/Contents/MacOS/LumaCaption"
+Scripts/build-swatex.sh
 swift_sources=(Sources/*.swift)
 swift_sources=(${swift_sources:#Sources/LocalSecrets.swift})
-swiftc -swift-version 5 -O -wmo -target arm64-apple-macos14.0 $swift_sources -o "$app/Contents/MacOS/XueScribe" -framework SwiftUI -framework AppKit -framework AVFoundation -framework ScreenCaptureKit -framework Carbon -framework NaturalLanguage
+swiftc -swift-version 5 -O -wmo -target arm64-apple-macos15.0 -I .build/swatex -L .build/swatex -lSwaTex $swift_sources -o "$app/Contents/MacOS/XueScribe" -framework SwiftUI -framework AppKit -framework AVFoundation -framework ScreenCaptureKit -framework Carbon -framework NaturalLanguage
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp Resources/NOTICE.txt "$app/Contents/Resources/NOTICE.txt"
 mkdir -p "$app/Contents/Resources/Licenses"
 cp Resources/Licenses/*.txt "$app/Contents/Resources/Licenses/"
+mkdir -p "$app/Contents/Resources/Fonts"
+cp Dependencies/SwaTex/SwaTexRender/Resources/Fonts/* "$app/Contents/Resources/Fonts/"
 # Models are downloaded and SHA-256 verified on first use. Never ship stale or
 # accidentally licensed model binaries inside the application bundle.
 bundled_models="$app/Contents/Resources/Models"

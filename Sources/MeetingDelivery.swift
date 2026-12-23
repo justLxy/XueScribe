@@ -3,55 +3,56 @@ import Foundation
 extension AnswerPrompt {
     // Keep per-turn cues out of the cached system instruction. An explicit manual
     // request (including image-only help) always takes priority over the transcript.
-    static func meetingTail(_ length: String, transcript: String, manual: String?) -> String {
+    static func meetingTail(_ length: String, transcript: String, manual: String?, prompts: PromptSettings = .init()) -> String {
+        func joined(_ rules: String...) -> String { rules.filter { !$0.isEmpty }.joined(separator: "\n") }
+        // A screenshot or typed question may hold a problem to solve in code; only the model can tell.
+        guard manual == nil else { return joined(length, prompts.value(.coding)) }
         let cue: String
-        if manual != nil {
-            cue = "只完成本次手动要求。按用户明确指定的语言作答，未指定时遵守语言规则。只解释或总结时不代拟发言，不重复任务或字数要求。"
+        let lines = transcript.split(whereSeparator: \.isNewline)
+        let remote = lines.filter { $0.hasPrefix("对方：") || $0.hasPrefix("对方（识别中）：") }
+        let turns = remote.suffix(3).map { String($0.drop(while: { $0 != "：" }).dropFirst()) }
+        // Prefer the most recent substantive question over trailing acknowledgments.
+        let question = turns.last { turn in
+            if turn.contains("?") || turn.contains("？") { return true }
+            return turn.range(of: #"(?i)\b(why|when|what|which|how|where|who|can you|did you|could you)\b|为什么|怎么|多少|是否|能否|请问|吗|呢"#, options: .regularExpression) != nil
+        } ?? turns.last ?? ""
+        let han = question.unicodeScalars.filter { (0x3400...0x9FFF).contains($0.value) }.count
+        let words = question.split { !$0.isASCII || !$0.isLetter }.count
+        if words >= 1 && han == 0 {
+            cue = prompts.value(.english)
+        } else if han >= 2 && han >= words {
+            cue = prompts.value(.chinese)
         } else {
-            let lines = transcript.split(whereSeparator: \.isNewline)
-            let remote = lines.filter { $0.hasPrefix("对方：") || $0.hasPrefix("对方（识别中）：") }
-            let turns = remote.suffix(3).map { String($0.drop(while: { $0 != "：" }).dropFirst()) }
-            // Prefer the most recent substantive question over trailing acknowledgments.
-            let question = turns.last { turn in
-                if turn.contains("?") || turn.contains("？") { return true }
-                return turn.range(of: #"(?i)\b(why|when|what|which|how|where|who|can you|did you|could you)\b|为什么|怎么|多少|是否|能否|请问|吗|呢"#, options: .regularExpression) != nil
-            } ?? turns.last ?? ""
-            let han = question.unicodeScalars.filter { (0x3400...0x9FFF).contains($0.value) }.count
-            let words = question.split { !$0.isASCII || !$0.isLetter }.count
-            if words >= 1 && han == 0 {
-                cue = """
-                For an English meeting question, answer in ENGLISH. State the key point first. Keep crucial qualifications, units and trade-offs.
-                Only claim a test was not run if explicitly documented. If unreported, say you can't confirm it. Don't invent outcomes or plans.
-                Output English speech, then a line containing only 【中文翻译】, then its faithful Chinese translation. For no pending question or an incomplete one, output only the prescribed Chinese status.
-                """
-            } else if han >= 2 && han >= words {
-                cue = "中文提问只用简体中文，不附译文。未提及是否做过的实验，只说无法确认，不要断言没做、正在做或会补做。保留关键条件。无待答问题或问题未说完时只返回对应状态。"
-            } else {
-                cue = languageRule
-            }
+            cue = ""
         }
-        return length + "\n" + cue + "\n现在请输出回答。"
+        let posed = remote.suffix(8).contains { $0.range(of: codingCue, options: .regularExpression) != nil }
+        return joined(length, posed ? prompts.value(.coding) : "", cue, prompts.value(.liveAnswer))
     }
+
+    /// Words that suggest the other side is posing a problem to solve in code. Every other live question
+    /// goes out without the coding rule, so ordinary answers cannot be affected by it.
+    private static let codingCue = #"(?i)\b(code|coding|algorithms?|implement|functions?|arrays?|(sub)?strings?|linked lists?|binary trees?|leetcode)\b|sql|代码|算法|编程|函数|数组|字符串|子串|链表|二叉树|手撕|写[个一]"#
 
     static let unfinished = "问题尚未说完"
     static let idle = "暂无待答问题"
 
-    /// Avoid answering a dangling object even when ASR has already finalized
-    /// the line. Keep complete partial questions usable without waiting for silence.
+    /// Only skip isolated openings with no subject. An earlier turn or even a
+    /// few words before the opening may already contain the whole question.
     static func isUnfinished(_ transcript: String) -> Bool {
-        guard let last = transcript.split(whereSeparator: \.isNewline).last,
-              last.hasPrefix("对方：") || last.hasPrefix("对方（识别中）："),
-              let start = last.firstIndex(of: "：") else { return false }
-        let live = last.hasPrefix("对方（识别中）：")
-        let text = last[last.index(after: start)...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let stem = text.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
-        guard !stem.isEmpty else { return live }
-        let incomplete = ["what happens if", "what if we", "how did you", "could you tell me about",
-                          "can you explain the", "如果去掉", "如果我们把", "我想问一下", "我想知道的是"]
-        if incomplete.contains(where: { stem.hasSuffix($0) }) { return true }
-        if stem.hasSuffix(" the") || stem.hasSuffix(" an") { return true }
-        guard live || text.hasSuffix("…") || text.hasSuffix("...") else { return false }
-        return [" a", " of", " to the", " if we", " remove", "如果我们", "能不能把", "去掉这个"].contains { stem.hasSuffix($0) }
+        let lines = transcript.split(maxSplits: 1, whereSeparator: \.isNewline)
+        guard lines.count == 1, let line = lines.first,
+              line.hasPrefix("对方：") || line.hasPrefix("对方（识别中）："),
+              let start = line.firstIndex(of: "：") else { return false }
+        let stem = line[line.index(after: start)...]
+            .trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).lowercased()
+        switch stem {
+        case "", "what happens if", "what if we", "how did you", "could you tell me about",
+             "can you explain the", "what happens if we remove the",
+             "如果去掉", "如果我们把", "我想问一下", "我想知道的是":
+            return true
+        default:
+            return false
+        }
     }
 
     // A newline is the preferred boundary. Do not treat 0.91 or a period at
@@ -66,4 +67,41 @@ extension AnswerPrompt {
         }
         return finished && !text.isEmpty ? text.endIndex : nil
     }
+
+    /// Separates code from prose so each can be shown in its own style. While a block is still
+    /// arriving it has no closing fence, so everything after the opening one counts as code.
+    static func parts(of answer: String) -> [AnswerPart] {
+        var lines = answer.split(separator: "\n", omittingEmptySubsequences: false)
+        // A fence can also arrive one backtick at a time.
+        if let last = lines.last?.trimmingCharacters(in: .whitespaces), last == "`" || last == "``" { lines.removeLast() }
+        var parts: [AnswerPart] = [], open: [Substring] = [], language: String?, margin = 0
+        func close() {
+            let text = open.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if text.contains(where: { !$0.isWhitespace }) { parts.append(AnswerPart(text: text, language: language)) }
+            open = []
+        }
+        for line in lines {
+            let mark = line.trimmingCharacters(in: .whitespaces), rest = mark.drop { $0 == "`" }
+            let indent = line.prefix { $0 == " " }.count
+            guard mark.count - rest.count >= 3, !rest.contains("`") else {
+                // Code under a list item is indented with its fence; copied like that, Python would not run.
+                open.append(language == nil ? line : line.dropFirst(min(indent, margin)))
+                continue
+            }
+            close()
+            margin = indent
+            let words = rest.trimmingCharacters(in: .whitespaces)
+            // Words after a closing fence still belong to the answer.
+            if language == nil { language = words } else { language = nil; open.append(Substring(words)) }
+        }
+        close()
+        return parts
+    }
+}
+
+/// A stretch of an answer: prose, or the contents of a fenced code block.
+struct AnswerPart: Equatable {
+    let text: String
+    let language: String?  // nil for prose, possibly empty for code
+    var isCode: Bool { language != nil }
 }

@@ -31,19 +31,50 @@ struct SettingsNote: View {
     }
 }
 
-/// Multi-line prompt editor that fits a grouped form row.
-struct PromptEditor: View {
-    @Binding var text:String
-    var minHeight:CGFloat = 90
-    var maxHeight:CGFloat = 220
-    var monospaced = true
-    var body: some View {
-        TextEditor(text:$text)
-            .font(monospaced ? .system(size:12,design:.monospaced) : .system(size:13))
-            .scrollContentBackground(.hidden)
-            .frame(minHeight:minHeight,maxHeight:max(minHeight,maxHeight))
-            .padding(6)
-            .background(.quaternary.opacity(0.6),in:RoundedRectangle(cornerRadius:6))
+/// Use the settings page's scroll view for both reading and editing long prompts.
+struct PromptEditor: NSViewRepresentable {
+    @Binding var text: String
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            text.wrappedValue = view.string
+            // Reveal the insertion point after SwiftUI has expanded the editor.
+            DispatchQueue.main.async { [weak view] in
+                guard let view, view.window?.firstResponder === view else { return }
+                view.scrollRangeToVisible(view.selectedRange())
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSTextView {
+        let view = NSTextView()
+        view.isRichText = false
+        view.allowsUndo = true
+        view.drawsBackground = false
+        view.font = .systemFont(ofSize: 13)
+        view.textColor = .labelColor
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.heightTracksTextView = false
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ view: NSTextView, context: Context) {
+        context.coordinator.text = $text
+        if view.string != text && !view.hasMarkedText() { view.string = text }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: NSTextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0, let height = view.height(fitting: width) else { return nil }
+        return CGSize(width: width, height: height)
     }
 }
 
@@ -55,7 +86,8 @@ struct PreferencesView: View {
             GeneralSettings(model:model).tabItem { Label("通用",systemImage:"gearshape") }
             CaptionSettings(model:model).tabItem { Label("字幕",systemImage:"captions.bubble") }
             AssistantSettings(assistant:model.assistant).tabItem { Label("AI 回答",systemImage:"sparkles") }
-            KnowledgeSettings(assistant:model.assistant).tabItem { Label("资料与 Prompt",systemImage:"doc.text") }
+            KnowledgeSettings(assistant:model.assistant).tabItem { Label("参考资料",systemImage:"doc.text") }
+            PromptPreferences(assistant:model.assistant).tabItem { Label("Prompt",systemImage:"text.bubble") }
             QuizSettings(capture:model.quickCapture,assistant:model.assistant).tabItem { Label("问答与截图",systemImage:"checklist") }
         }
         .padding(.top,6)
@@ -152,7 +184,10 @@ struct CaptionSettings: View {
                 FontSizeControl(title:"英文字号",size:$model.englishFontSize)
                 Toggle("显示识别原文（含实时字幕）",isOn:$model.showEnglish)
                 Toggle("显示简体中文",isOn:$model.showChinese)
-                if model.meetingMode { Toggle("显示 AI 回答面板",isOn:$model.showAssistantPane) }
+                if model.meetingMode {
+                    FontSizeControl(title:"AI 回答字号",size:$model.answerFontSize)
+                    Toggle("显示 AI 回答面板",isOn:$model.showAssistantPane)
+                }
             } header: { Text("显示") } footer: {
                 if model.displayMode == "history" { SettingsNote("上滚暂停跟随，可回看英中记录；完整记录始终保存。") }
             }
@@ -198,7 +233,12 @@ struct CaptionSettings: View {
                 SettingsNote(providerNote + (model.assemblyAIKeyMessage.isEmpty ? "" : " " + model.assemblyAIKeyMessage) + " 模型保存在 Application Support/XueScribe/Models，删除后下次开始时重新下载。")
             }
             Section {
-                PromptEditor(text:$model.glossary,minHeight:120,maxHeight:200)
+                TextEditor(text:$model.glossary)
+                    .font(.system(size:12,design:.monospaced))
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight:120,maxHeight:200)
+                    .padding(6)
+                    .background(.quaternary.opacity(0.6),in:RoundedRectangle(cornerRadius:6))
             } header: { Text("课程术语表") } footer: { SettingsNote("每行：English = 中文。只有当前英文里出现的术语才会发送给本地翻译模型。") }
             Section {
                 HStack {
@@ -275,10 +315,10 @@ struct AssistantSettings: View {
                     }
                 }
                 if assistant.selectedModels.contains(where:\.isDeepReasoning) {
-                    Toggle("Hydrogen / Neon 繁忙时自动改用 3.8 Flash",isOn:$assistant.flashFallback)
+                    Toggle("Helium / Neon 繁忙时自动改用 3.8 Flash",isOn:$assistant.flashFallback)
                 }
             } header: { Text("回答模型") } footer: {
-                SettingsNote("可多选并行回答。实时会议可先用低思考，复杂问题再提高强度。Gemini Flash 系列中仅 3.5 支持极简。Flash 系列支持资料预读缓存，Hydrogen / Neon 不支持。DeepSeek 走 Vertex 的第三方模型服务（用 GCP 项目结算），官方 API 方式下不可选；它能看截图，参考资料会在本机转成文字后发送（音视频跳过）；关掉思考更快但容易答错。")
+                SettingsNote("可多选并行回答。实时会议可先用低思考，复杂问题再提高强度。Helium 和 3.5 系列支持极简。Flash 系列支持资料预读缓存。DeepSeek 走 Vertex 的第三方模型服务（用 GCP 项目结算），官方 API 方式下不可选；它能看截图，参考资料会在本机转成文字后发送（音视频跳过）；关掉思考更快但容易答错。")
             }
             Section {
                 Picker("默认回答长度",selection:$assistant.mode) {
@@ -295,6 +335,84 @@ struct AssistantSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct PromptPreferences: View {
+    @ObservedObject var assistant: AnswerAssistant
+    private final class Selection: ObservableObject {
+        @Published var group = PromptField.Group.meeting
+        @Published var confirmingReset = false
+    }
+    @StateObject private var selection = Selection()
+    private var group: PromptField.Group { selection.group }
+
+    private var note: String {
+        switch group {
+        case .meeting: return "基础指令和自定义偏好用于所有会议回答。Short 与 Detailed 二选一。算法题规则在发送截图、文字或对方提到写代码时附加。需要单独显示译文时，请保留【中文翻译】。"
+        case .live: return "点击「AI 回答」时根据提问语言附加对应提示。语种不明确时沿用基础指令。转录标签也用于手动提问附带的对话。"
+        case .manual: return "手动提问沿用会议基础指令、长度设置和算法题规则。问题、图片和引用内容会自动带入。"
+        case .quiz: return "仅用于问答模式。题目和截图会自动带入。菜单栏适合显示简短答案。"
+        case .translation: return "仅用于本地字幕翻译。术语表在「字幕」中编辑，匹配时才附加术语。"
+        case .documents: return "文件名和正文会自动带入。修改资料提示后会更新资料缓存。"
+        case .connection: return "仅在「AI 回答」中测试连接时发送。建议让模型只回复一个词。"
+        }
+    }
+
+    private func editor(_ field: PromptField) -> some View {
+        let definition = field.definition
+        let text = Binding(get: { assistant.prompts[field] }, set: { assistant.prompts[field] = $0 })
+        return VStack(alignment:.leading,spacing:6) {
+            HStack {
+                Text(definition.title).fontWeight(.medium)
+                Spacer()
+                if text.wrappedValue != definition.text {
+                    Button("恢复默认") { text.wrappedValue = definition.text }
+                        .buttonStyle(.link).controlSize(.small)
+                }
+            }
+            PromptEditor(text:text)
+                .accessibilityLabel(definition.title)
+                .padding(6)
+                .background(.quaternary.opacity(0.6),in:RoundedRectangle(cornerRadius:6))
+            if text.wrappedValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                if field == .custom {
+                    SettingsNote("可选。填写你的角色、课程背景或表达偏好。")
+                } else {
+                    SettingsNote(field.required ? "留空时使用默认指令。" : "已停用这条提示。")
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            Picker("场景",selection:$selection.group) {
+                ForEach(PromptField.Group.allCases,id:\.self) { item in Text(item.rawValue).tag(item) }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            .padding(.horizontal,20).padding(.top,12)
+            Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2).padding(.horizontal,22)
+            ScrollView {
+                VStack(alignment:.leading,spacing:18) {
+                    ForEach(PromptField.allCases.filter { $0.definition.group == group },id:\.self) { field in
+                        editor(field)
+                    }
+                }.padding(.horizontal,20).padding(.vertical,8)
+            }.id(group)
+            HStack {
+                Text("修改自动保存，下次请求生效。").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Button("全部恢复默认…") { selection.confirmingReset = true }
+                    .disabled(assistant.prompts == PromptSettings())
+                    .confirmationDialog("恢复所有 Prompt 的默认值？",isPresented:$selection.confirmingReset) {
+                        Button("全部恢复默认",role:.destructive) { assistant.prompts = PromptSettings() }
+                        Button("取消",role:.cancel) {}
+                    } message: {
+                        Text("所有场景的修改和自定义偏好都会清除。参考资料和术语表会保留。")
+                    }
+            }.padding(.horizontal,20).padding(.bottom,14)
+        }
     }
 }
 
@@ -339,29 +457,6 @@ struct KnowledgeSettings: View {
                 }
             } footer: {
                 SettingsNote("支持 PDF、Office、Markdown、代码、图片和音视频。旧版 .xls 请先转存为 .xlsx。Office 和 Markdown 等在本机转换。官方 API 对原生文件使用上传引用；Vertex 内联文件合计上限 18 MB。")
-            }
-            Section {
-                PromptEditor(text:$assistant.customPrompt,minHeight:80,maxHeight:160,monospaced:false)
-            } header: { Text("自定义 Prompt") } footer: {
-                SettingsNote("会议模式中每次回答都会附加这段要求。例如：我在面试数据科学岗位，回答时多提用户增长相关的经历。")
-            }
-            Section {
-                PromptEditor(text:$assistant.basePrompt,minHeight:160,maxHeight:240)
-                LabeledContent("Short 长度规则") { EmptyView() }
-                PromptEditor(text:$assistant.shortRule,minHeight:44,maxHeight:80)
-                LabeledContent("Detailed 长度规则") { EmptyView() }
-                PromptEditor(text:$assistant.detailedRule,minHeight:44,maxHeight:80)
-                HStack {
-                    Spacer()
-                    Button("全部恢复默认") {
-                        assistant.basePrompt = AnswerPrompt.defaultSystem
-                        assistant.shortRule = AnswerPrompt.defaultShortRule
-                        assistant.detailedRule = AnswerPrompt.defaultDetailedRule
-                    }
-                    .disabled(assistant.basePrompt == AnswerPrompt.defaultSystem && assistant.shortRule == AnswerPrompt.defaultShortRule && assistant.detailedRule == AnswerPrompt.defaultDetailedRule)
-                }
-            } header: { Text("内置回答规则") } footer: {
-                SettingsNote("基础规则用于识别问题、约束事实和语言。自定义 Prompt 补充场景偏好。每次请求末尾附加长度和语种提示。")
             }
         }
         .formStyle(.grouped)
@@ -424,15 +519,9 @@ struct QuizSettings: View {
                 SettingsNote("每题开始时固定顺序，首选模型在最左边。全部答完且一致时只显示一个答案。… 表示等待，! 表示失败，答案右上角的 ′ 表示由 3.8 Flash 代答。")
             }
             Section {
-                PromptEditor(text:$assistant.quizPrompt,minHeight:160,maxHeight:240)
                 Toggle("附带参考资料（会变慢）",isOn:$assistant.quizUsesDocuments)
-                HStack {
-                    Spacer()
-                    Button("恢复默认") { assistant.quizPrompt = AnswerPrompt.quizSystem }
-                        .disabled(assistant.quizPrompt == AnswerPrompt.quizSystem)
-                }
-            } header: { Text("极简问答 Prompt") } footer: {
-                SettingsNote("问答模式专用指令：不带对话转录和自定义 Prompt，只输出最终答案。模型与思考强度在「AI 回答」中设置。")
+            } header: { Text("问答上下文") } footer: {
+                SettingsNote("问答不带会议转录。可在「Prompt › 问答」中修改回答规则。")
             }
         }
         .formStyle(.grouped)
@@ -708,6 +797,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
             ("3-assistant",AnyView(AssistantSettings(assistant:model.assistant))),
             ("4-knowledge",AnyView(KnowledgeSettings(assistant:model.assistant))),
             ("5-quiz",AnyView(QuizSettings(capture:model.quickCapture,assistant:model.assistant))),
+            ("6-prompts",AnyView(PromptPreferences(assistant:model.assistant))),
         ]
         var windows: [NSWindow] = []
         for (name,view) in pages {
@@ -743,6 +833,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         case 4: model.quickCapture.clear(assistant)
         case 5 where model.meetingMode:
             if !model.showAssistantPane { model.showAssistantPane = true }
+            // Without a menu bar summary, a hidden window would leave the keystroke with no visible effect.
+            if !panel.isVisible, assistant.menuBarLength.widthBudget == 0 { panel.orderFrontRegardless() }
             assistant.generate()
         default: break
         }

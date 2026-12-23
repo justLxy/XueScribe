@@ -341,7 +341,19 @@ final class TranscriptJournal {
     private var textEnd: UInt64 = 0
 
     private var speakers: [UUID: String] = [:]
+    private var answers: [UUID: String] = [:]
 
+    /// An AI answer, kept among the lines spoken around it.
+    func answer(_ text: String, translation: String, question: String, model: String) throws {
+        try record(["type":"answer", "model":model, "question":question, "text":text, "translation":translation])
+        var lines = ["[\(timestampFormatter.string(from:Date()))] AI 回答 · \(model)"]
+        if !question.isEmpty { lines.append("问题: \(question)") }
+        lines.append(text)
+        if !translation.isEmpty { lines.append("中文: \(translation)") }
+        let id = UUID()
+        order.append(id); answers[id] = lines.joined(separator: "\n") + "\n\n"
+        try rewriteText(from: order.count - 1, at: textEnd)
+    }
     func upsert(_ segment: CaptionSegment, speaker: String? = nil) throws {
         if segments[segment.id] == nil { order.append(segment.id) }
         if let speaker { speakers[segment.id] = speaker }
@@ -373,9 +385,9 @@ final class TranscriptJournal {
     private func rewriteText(from position: Int, at cut: UInt64) throws {
         var contents = Data()
         for id in order[position...] {
-            guard let segment = segments[id] else { continue }
+            guard let entry = answers[id] ?? segments[id].map({ pair($0, translations[id]) }) else { continue }
             offsets[id] = cut + UInt64(contents.count)
-            contents.append(contentsOf: pair(segment, translations[id]).utf8)
+            contents.append(contentsOf: entry.utf8)
         }
         if cut < textEnd { try text.truncate(atOffset: cut) }
         try text.seek(toOffset: cut)
